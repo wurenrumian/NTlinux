@@ -5,6 +5,22 @@ import starlight from '@astrojs/starlight';
 export default defineConfig({
   site: 'https://wurenrumian.github.io',
   base: '/NTlinux',
+  vite: {
+    optimizeDeps: {
+      // Mermaid 按需动态导入各类图的模块（flowchart / sequenceDiagram /
+      // stateDiagram 各是独立 chunk）。若等到运行时首次用到某类图才发现依赖，
+      // Vite 优化器会中途重跑并更换版本哈希，页面已持有的旧 URL 随即 404：
+      //   "Failed to fetch dynamically imported module .../sequenceDiagram-*.js?v=..."
+      // 这里在启动时就把三类图一并预打包，避免中途重新优化。
+      // （不要改用 exclude —— 那会让 dev 逐个提供 mermaid 的上千个模块，
+      //   加载极慢，图会长时间卡在"绘制中"。）
+      include: [
+        'mermaid',
+        'mermaid > dagre-d3-es',
+        'mermaid > cytoscape',
+      ],
+    },
+  },
   integrations: [
     starlight({
       title: 'NT vs Linux',
