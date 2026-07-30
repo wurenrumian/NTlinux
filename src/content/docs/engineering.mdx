@@ -1,0 +1,332 @@
+---
+title: 11 · 工程与生态
+description: 开发流程、发布节奏、代码规模、许可、硬件支持、测试体系、SDV vs Coccinelle
+sidebar:
+  order: 11
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import Timeline from '../../components/Timeline.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## 开发流程
+
+<Mermaid
+  title="Linux 的补丁流程：一个公开的、分层的信任网络"
+  code={`
+flowchart TB
+  DEV["开发者写补丁<br/><i>任何人都可以</i>"]
+  DEV --> FMT["git format-patch / b4<br/>get_maintainer.pl 找收件人"]
+  FMT --> ML["<b>邮件列表</b><br/>LKML + 子系统列表<br/><i>永久公开归档</i>"]
+  ML --> REV{"评审"}
+  REV -->|Nacked-by| DEV
+  REV -->|"Reviewed-by<br/>Acked-by<br/>Tested-by"| SUB["子系统维护者的 git 树"]
+  SUB --> NEXT["<b>linux-next</b><br/>每日集成构建<br/><i>暴露跨子系统冲突</i>"]
+  NEXT --> MW["合并窗口<br/><i>每周期头两周</i>"]
+  MW --> LINUS["Linus 合入主线"]
+  LINUS --> RC["-rc1 … -rc7<br/><i>约 7 周，只收 fix</i>"]
+  RC --> REL["正式版发布"]
+  REL --> STABLE["stable 分支<br/><i>Greg KH 挑选 fix</i>"]
+  classDef pub fill:#fffbeb,stroke:#d97706,stroke-width:2px
+  classDef gate fill:#fef3c7,stroke:#b45309
+  class ML pub
+  class REV,NEXT,MW gate
+`}
+/>
+
+```text title="每个补丁携带一条可追溯的责任链"
+commit a1b2c3d4e5f6...
+Author: Someone <someone@example.com>
+Date:   Tue Jul 29 20:00:00 2025 +0800
+
+    net: mydrv: fix use-after-free in teardown path
+
+    The device teardown released the ring buffer before the NAPI
+    poll had been disabled, so a concurrent poll could dereference
+    freed memory.  Disable NAPI first.
+
+    Found by KASAN.
+
+    Fixes: 1234abcd5678 ("net: mydrv: add NAPI support")
+    Cc: stable@vger.kernel.org        # ← 请求回移到 stable 分支
+    Reported-by: syzbot+abc123@syzkaller.appspotmail.com
+    Signed-off-by: Someone <someone@example.com>       # ← DCO：作者声明来源合法
+    Reviewed-by: Reviewer <rev@example.com>
+    Signed-off-by: Subsystem Maintainer <m@example.com> # ← 经手人也签
+```
+
+<Aside type="note" title="Signed-off-by 与 DCO">
+源于 2004 年 SCO 诉讼后引入的 **DCO（Developer Certificate of Origin）**：
+每个补丁必须有作者的 `Signed-off-by`，经手的每个维护者也加一行——
+形成**可追溯的法律责任链**。
+</Aside>
+
+| 维度 | Windows NT | Linux |
+|---|---|---|
+| 组织 | 微软内部（Windows Core OS），层级式 | 全球分布式，**维护者层级 + 信任网络** |
+| 版本控制 | 曾用 SourceDepot（Perforce 变体），2017 起 **Git + VFS for Git**（仓库 300 GB、350 万文件，普通 Git 撑不住） | **Git**（Linus 2005 年为此专门写的） |
+| 评审形式 | 内部工具，**非公开** | **公开邮件列表**，所有讨论永久归档 |
+| 谁能提交 | 微软员工 | **任何人**（一个补丁一个补丁地建立信誉） |
+| 决策 | 产品经理 + 架构师 + 管理层 | 维护者共识，Linus 最终仲裁 |
+
+## 发布节奏
+
+<Compare>
+<Fragment slot="nt">
+
+<Timeline
+  side="nt"
+  items={[
+    { year: '1993–2007', title: '大版本模式', body: 'NT 4 → 2000 → XP → Vista，2–3 年一个大版本。' },
+    { year: '2015', title: 'Windows 10「服务化」', body: '半年 / 一年一次功能更新，试图向持续交付靠拢。' },
+    { year: '2021–', title: 'Windows 11', body: '一年一次功能更新 + 每月补丁星期二。' },
+  ]}
+/>
+
+- 长期支持：**LTSC 10 年**；Server 5+5 年
+- 版本号是**营销驱动**的：Windows 11 的内核版本仍然是 **10.0**
+
+</Fragment>
+<Fragment slot="linux">
+
+**每 9–10 周一个版本**，雷打不动。
+
+```
+第 0–2 周   合并窗口（merge window）—— 收新特性
+第 2–9 周   -rc1 … -rc7 —— 只收 fix
+第 9–10 周  发布，下一轮开始
+```
+
+- stable 分支：**每周多次**
+- **LTS 内核**：通常 2 年（2023 年从 6 年缩短，因回归测试成本）
+- 发行版自行延长：RHEL 10 年+、Ubuntu LTS 5–12 年
+- 版本号是**纯计数**：4.x→5.x、5.19→6.0 都无技术含义
+  （Linus：手指头不够数了就进位）
+
+</Fragment>
+</Compare>
+
+<Verdict winner="linux" label="9 周一版是一项重要的工程成就">
+它**消除了「大版本」的压力**——每个特性按自己的节奏成熟后合入，
+避免了「赶大版本」导致的质量下滑。没赶上这一版，9 周后还有下一版。
+
+Windows 从 Win10 起也向此方向移动，但受限于向后兼容与 OEM 生态，节奏慢得多。
+</Verdict>
+
+## 代码规模与语言
+
+| | Windows NT | Linux 6.x |
+|---|---|---|
+| 总代码量 | 未公开。全 OS **估 4000 万–5000 万行** | **~4000 万行**（含全部驱动与文档） |
+| 驱动占比 | 大（inbox 驱动数千个） | **~60–70%** 在 `drivers/`；`arch/` ~10% |
+| 主语言 | **C**（内核）、部分 C++、少量汇编 | **C**（GNU C，gnu11）+ 汇编 |
+| 内存安全语言 | **Rust 试点**（2023 起：Win32k GDI 区域、DWriteCore 部分） | **Rust for Linux**（6.1 基础设施；6.8+ 有真实驱动：Nova GPU、Android binder、NVMe 原型） |
+| 构建系统 | 内部（razzle → MSBuild/CMake 混合） | **Kbuild**（Makefile + Kconfig） |
+| 配置 | 编译时基本固定，功能靠运行时检测 | **Kconfig：~2 万个配置项** |
+| 编译器 | MSVC（主要），近年也支持 Clang | **GCC**（主要）+ **Clang/LLVM**（完整支持，`LLVM=1`） |
+
+```bash title="可裁剪性：同一份源码，从 MB 到 EB"
+# 嵌入式：裁到 1 MB 以下
+make tinyconfig
+# 发行版：全开
+make allmodconfig
+# 只为当前硬件构建
+make localmodconfig
+```
+
+<Verdict winner="linux" label="可裁剪性是巨大优势">
+同一份源码能编译出运行在 **8 MB RAM 路由器**上的内核，
+和运行在 **4096 核超算**上的内核。
+
+NT 的可裁剪性有限——Windows IoT Core、Nano Server 是**产品层面**的裁剪，
+不是内核级配置。
+</Verdict>
+
+<Aside type="note" title="Rust 的引入：一次有趣的平行实验">
+两家几乎同时（2022–2023）开始在内核引入 Rust，**理由相同**——
+微软公开数据：**70% 的 CVE 是内存安全问题**。
+
+- **Linux 的过程**：公开的、有争议的、逐步的（2024 年还发生了维护者辞职风波）
+- **微软的过程**：不透明但看起来更快（不需要说服社区）
+
+两条路各有代价：公开辩论慢但决策被充分检验；内部决策快但外部无法评估其权衡。
+</Aside>
+
+## 许可与商业模式
+
+| | Windows NT | Linux |
+|---|---|---|
+| 许可证 | 专有（EULA） | **GPLv2 only**（Linus 明确拒绝 "or later"） |
+| 源码可得 | 否（Shared Source 给政府与大客户；有若干次泄露） | **完全公开** |
+| 驱动许可 | 任意，微软不要求开源 | GPL 驱动可用全部符号；**非 GPL 模块只能用 `EXPORT_SYMBOL` 而非 `EXPORT_SYMBOL_GPL`**，且会 taint 内核 |
+| 商业模式 | 授权费 + Azure + 订阅 | 内核免费；商业化在发行版支持、云服务、硬件、嵌入式 |
+| 专利 | 持有大量；曾对 Android 厂商收专利费 | **OIN 专利互不侵犯**（微软 2018 年加入并开放 6 万项专利） |
+| 治理 | 微软 | **Linux 基金会**（持商标、雇 Linus，但不控制技术决策） |
+
+```c title="EXPORT_SYMBOL_GPL：许可证在代码里的直接体现"
+// 任何模块都能用
+EXPORT_SYMBOL(kmalloc);
+
+// 只有声明 GPL 兼容许可的模块能用
+EXPORT_SYMBOL_GPL(kvm_get_kvm);
+
+MODULE_LICENSE("GPL");     // ← 不写这个，很多符号链接不上
+```
+
+<Verdict winner="tie" label="GPLv2 的实际影响">
+- **强制驱动开源**（或至少让厂商在法律灰区中难受）——NVIDIA 长期用「薄 GPL 垫片 + 闭源 blob」规避，2022 年才开源内核模块部分
+- **促成「上游优先」文化**——厂商发现维护树外驱动成本太高，最终选择上游
+- **阻止分叉碎片化**——任何分支的改进必须开源，因此容易回流（对比 BSD 宽松许可导致的商业分叉）
+</Verdict>
+
+## 硬件支持
+
+| | Windows | Linux |
+|---|---|---|
+| CPU 架构 | x86、x64、ARM64（历史上有 MIPS/Alpha/PowerPC/Itanium，均已终止） | **x86/x86_64、ARM/ARM64、RISC-V、PowerPC、s390(大型机)、MIPS、LoongArch、SPARC、m68k…**（20+） |
+| 嵌入式 | Windows IoT（能力有限） | **绝对统治**（路由器、汽车、电视、相机、工业控制、卫星） |
+| 移动 | Windows Phone 已死 | **Android = 全球 70%+ 移动 OS** |
+| 服务器 / 云 | Windows Server 有份额但下滑 | **公有云 VM 的绝大多数、全部 Top500 超算** |
+| 桌面 | **绝对统治**（~70%） | ~4%（Steam Deck / ChromeOS 在增长） |
+
+### 驱动分发模型：一个深刻的差异
+
+<Compare>
+<Fragment slot="nt">
+
+**驱动是厂商的产品**，与 OS 分离，通过 Windows Update / OEM 分发。
+
+- ✅ **新硬件当天可用**——厂商与微软同步开发
+- ❌ **老硬件在厂商停止支持后逐渐失效**（Win11 上跑不了的老打印机）
+- ❌ Win11 的 TPM 2.0 / CPU 白名单争议
+
+</Fragment>
+<Fragment slot="linux">
+
+**驱动是内核的一部分**，数千个在 `drivers/`，装完系统即可用。
+
+- ✅ **硬件被上游支持后，永远被支持**（除非代码无人维护被删）
+- ✅ **老硬件长尾极长**——i486 支持到 2022 年才移除，i386 到 3.8
+- ❌ 新硬件需等驱动进主线 + 等发行版更新内核
+  （Intel/AMD/Broadcom 通常提前一年上游，所以实际影响有限）
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie">
+**Linux 对老硬件的支持远好于 Windows；对新硬件通常慢几个月**——
+除非厂商提前上游，而主要厂商都会这么做。
+
+这是同一个选择（驱动在树内 vs 树外）的两面。
+</Verdict>
+
+## 测试与质量保证
+
+| | Windows | Linux |
+|---|---|---|
+| 自动化测试 | 内部 TAEF/WTT；**HLK**（Hardware Lab Kit，厂商必须通过才能 WHQL 签名） | **kselftest**、**LTP**、`xfstests`（文件系统）、`blktests` |
+| 持续集成 | 内部门禁 + **Insider 环**（数百万真实用户测试） | **0-day test bot**（Intel，编译+启动+性能回归，几小时内报告）、**KernelCI**、**syzbot**、Linaro LKFT |
+| Fuzzing | 内部 fuzzing + MSRC 悬赏 | **syzkaller / syzbot**（Google，持续 fuzz，**公开 dashboard**，已报告 1 万+ bug） |
+| 静态分析 | **SDV**（Static Driver Verifier）、CodeQL | **Sparse**、**Coccinelle**、Smatch、Clang 分析、Coverity |
+| 运行时检测 | **Driver Verifier** | KASAN/KMSAN/KCSAN/UBSAN/KFENCE/lockdep/**fault-injection** |
+
+### 两个最能体现哲学差异的工具
+
+<Compare title="同一个问题「API 契约如何被遵守」的两种答案">
+<Fragment slot="nt">
+
+**SDV（Static Driver Verifier）**——微软研究院成果的产品化。
+
+用**模型检查**（SLAM 引擎）验证驱动代码是否违反 DDI 使用规则：
+
+```c
+// SDV 规则示例（SLIC 语言）：
+// 「不能在 DISPATCH_LEVEL 调用需要 PASSIVE_LEVEL 的函数」
+state { KIRQL irql = PASSIVE_LEVEL; }
+
+KeRaiseIrql.exit  { irql = $2; }
+KeLowerIrql.entry { irql = $1; }
+
+IoBuildDeviceIoControlRequest.entry {
+    if (irql != PASSIVE_LEVEL)
+        abort "IrqlIoApi: called at wrong IRQL";
+}
+```
+
+**造工具来验证第三方遵守契约。**<br />
+这是**形式化方法在工业界最成功的应用之一**。
+
+</Fragment>
+<Fragment slot="linux">
+
+**Coccinelle**——用「语义补丁」在 4000 万行代码上自动重构。
+
+```diff
+// 一个真实的语义补丁（SmPL 语言）
+@@
+expression E;
+@@
+- kzalloc(E, GFP_KERNEL)
++ kvzalloc(E, GFP_KERNEL)
+
+@@
+identifier f;
+expression e1, e2;
+@@
+  f(...) {
+    ...
+-   if (e1 == NULL) return -ENOMEM;
++   if (!e1) return -ENOMEM;
+    ...
+  }
+```
+
+```bash
+$ make coccicheck COCCI=scripts/coccinelle/api/kvmalloc.cocci MODE=patch
+# 一次性生成全树所有调用点的补丁
+```
+
+**造工具来批量修改所有代码以适应新契约。**
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie" label="这是全书最凝练的一组对照">
+微软假设**契约不可变**，所以造工具**验证第三方是否遵守**。<br />
+Linux 假设**代码全在手上**，所以造工具**批量改写以适应新契约**。
+
+**Coccinelle 正是「不需要稳定内核 ABI」能够成立的技术前提**——
+当一个内核 API 变更时，维护者用它一次性更新全树所有调用者。
+没有这个工具，[第 08 篇](/NTlinux/syscall-abi/)描述的那套哲学就不可行。
+</Verdict>
+
+## 文档
+
+| | Windows | Linux |
+|---|---|---|
+| 官方文档 | **Microsoft Learn**：极详尽的 API 参考，**每个函数标注 IRQL 要求**、参数、返回值、示例 | `Documentation/`（内核树内，reST）；**质量参差**，很多子系统缺失或过时 |
+| 权威书籍 | **《Windows Internals》**（7 版）——事实上的 NT 圣经 | 《Linux Kernel Development》（较旧）、**LWN.net**（最重要的持续性来源） |
+| 设计文档 | 内部，不公开 | **邮件列表讨论 + 提交信息就是设计文档**；`git log` 是最权威的「为什么」 |
+| 最终真理 | 文档 + 行为（源码不可见） | **源码** |
+
+<Verdict winner="tie">
+**文档质量 Windows 明显胜出**——这是闭源系统的必然投入。
+
+**设计决策的可追溯性 Linux 胜出**——你可以找到 2007 年某个补丁的邮件讨论，
+看到当时权衡了什么、谁反对、为什么最终这样做。
+</Verdict>
+
+## 从工程角度的总结
+
+| | Windows NT | Linux |
+|---|---|---|
+| 优势 | 一致的架构愿景、强兼容承诺、优秀的文档与调试工具、形式化验证驱动、企业功能完整 | 快速演进、可裁剪、全架构覆盖、公开评审、世界级的自动化测试与静态分析、可编程性 |
+| 劣势 | 历史包袱（win32k、WDM）、闭源导致可审计性差、演进受兼容约束、容器场景架构不利 | 树外驱动地狱、文档参差、子系统质量不均、缺乏统一架构愿景 |
+| 最能代表其哲学的一件事 | **为了让 20 年前的程序继续运行，在系统里为具体程序打 shim** | **为了删掉一个错误的 API，用 Coccinelle 一次性改掉全树 3000 处调用** |
+
+<Aside type="tip" title="下一篇">
+[12 · 术语速查表](/NTlinux/cheatsheet/) —— 200+ 条术语对照、
+各领域优势速判、十条核心洞察。
+</Aside>

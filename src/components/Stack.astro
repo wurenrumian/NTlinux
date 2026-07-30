@@ -1,0 +1,49 @@
+---
+/**
+ * 分层结构图：从上到下的带状层，支持分组与"特权边界"分隔线。
+ * <Stack side="nt" layers={[{name:'用户态', items:['app','ntdll'], tone:'user'}, {divider:'syscall'}, ...]} />
+ */
+export interface Layer {
+  /** 层名（左侧竖排标签） */
+  name?: string;
+  /** 该层内的块 */
+  items?: string[];
+  /** 该层说明 */
+  note?: string;
+  /** user | kernel | hw | hv */
+  tone?: 'user' | 'kernel' | 'hw' | 'hv';
+  /** 若设置，则此条渲染为一条边界虚线而非层 */
+  divider?: string;
+}
+interface Props {
+  title?: string;
+  side?: 'nt' | 'linux';
+  layers: Layer[];
+}
+const { title, side = 'nt', layers } = Astro.props;
+---
+
+<figure class:list={['stackfig', `sf-${side}`]}>
+  {title && <figcaption class="stack-title">{title}</figcaption>}
+  <div class="stack-body">
+    {
+      layers.map((l) =>
+        l.divider ? (
+          <div class="stack-divider">
+            <span>{l.divider}</span>
+          </div>
+        ) : (
+          <div class:list={['stack-layer', `sl-${l.tone ?? 'kernel'}`]}>
+            {l.name && <div class="stack-name">{l.name}</div>}
+            <div class="stack-items">
+              {(l.items ?? []).map((i) => (
+                <span class="stack-item">{i}</span>
+              ))}
+              {l.note && <span class="stack-note">{l.note}</span>}
+            </div>
+          </div>
+        )
+      )
+    }
+  </div>
+</figure>

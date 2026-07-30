@@ -1,0 +1,44 @@
+---
+/**
+ * 演进时间线。
+ * <Timeline side="linux" items={[{year:'2002', title:'epoll', body:'…', bad:'…'}]} />
+ */
+export interface Item {
+  year: string;
+  title: string;
+  body?: string;
+  /** 当时的遗留问题 / 代价 */
+  bad?: string;
+  /** 里程碑高亮 */
+  highlight?: boolean;
+}
+interface Props {
+  title?: string;
+  side?: 'nt' | 'linux' | 'both';
+  items: Item[];
+}
+const { title, side = 'both', items } = Astro.props;
+---
+
+<figure class:list={['tl', `tl-${side}`]}>
+  {title && <figcaption class="tl-title">{title}</figcaption>}
+  <ol class="tl-list">
+    {
+      items.map((it) => (
+        <li class:list={['tl-item', it.highlight && 'tl-hi']}>
+          <span class="tl-year">{it.year}</span>
+          <div class="tl-content">
+            <b class="tl-name">{it.title}</b>
+            {it.body && <p class="tl-body">{it.body}</p>}
+            {it.bad && (
+              <p class="tl-bad">
+                <span>代价</span>
+                {it.bad}
+              </p>
+            )}
+          </div>
+        </li>
+      ))
+    }
+  </ol>
+</figure>

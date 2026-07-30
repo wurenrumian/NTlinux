@@ -1,0 +1,37 @@
+---
+/**
+ * NT / Linux 并排对照卡片。
+ * 用法：
+ *   <Compare>
+ *     <Fragment slot="nt"> ...markdown... </Fragment>
+ *     <Fragment slot="linux"> ...markdown... </Fragment>
+ *   </Compare>
+ */
+interface Props {
+  /** 左栏标题，默认 Windows NT */
+  nt?: string;
+  /** 右栏标题，默认 Linux */
+  linux?: string;
+  /** 整体小标题 */
+  title?: string;
+}
+const { nt = 'Windows NT', linux = 'Linux', title } = Astro.props;
+---
+
+<div class="cmp">
+  {title && <p class="cmp-title">{title}</p>}
+  <div class="cmp-grid">
+    <section class="cmp-col cmp-nt">
+      <header class="cmp-head">
+        <span class="cmp-dot"></span>{nt}
+      </header>
+      <div class="cmp-body"><slot name="nt" /></div>
+    </section>
+    <section class="cmp-col cmp-linux">
+      <header class="cmp-head">
+        <span class="cmp-dot"></span>{linux}
+      </header>
+      <div class="cmp-body"><slot name="linux" /></div>
+    </section>
+  </div>
+</div>

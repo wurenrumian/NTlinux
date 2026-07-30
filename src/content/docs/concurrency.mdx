@@ -1,0 +1,350 @@
+---
+title: 06 · 同步与并发
+description: IRQL 数轴 vs 正交上下文标志、同步原语对照、RCU、lockdep、内存模型、可扩展性
+sidebar:
+  order: 6
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import IrqlLadder from '../../components/IrqlLadder.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## 最根本的差异：一个数轴 vs 几个开关
+
+<IrqlLadder />
+
+### NT 的三个不变式
+
+1. CPU 只能被**更高 IRQL** 的事件打断。
+2. 代码运行在 IRQL ≥ `DISPATCH_LEVEL` 时，**当前 CPU 上的调度器被关闭**——
+   不能等待、不能睡眠、不能缺页。
+3. **提升 IRQL 与获取自旋锁是同一件事的两面**：
+
+```c
+// KeAcquireSpinLock 内部做的两件事本质上是一件
+KIRQL old;
+KeAcquireSpinLock(&g_lock, &old);   // = 提升到 DISPATCH_LEVEL + 拿锁
+    /* 临界区：此 CPU 不会被调度器切走 */
+KeReleaseSpinLock(&g_lock, old);    // = 放锁 + 恢复原 IRQL
+
+// 在已知 IRQL 的场景可以省一次读取
+KeAcquireSpinLockAtDpcLevel(&g_lock);     // 调用者保证已在 DISPATCH_LEVEL
+KeReleaseSpinLockFromDpcLevel(&g_lock);
+```
+
+WDK 文档为**每个内核 API 标注了 IRQL 要求**，静态验证器（SDV）能据此检查驱动。
+
+<Aside type="danger" title="违反的后果">
+`IRQL_NOT_LESS_OR_EQUAL`（bugcheck **0xA**）——Windows 最著名的蓝屏码。
+含义就是「在过高的 IRQL 上访问了可分页或无效的内存」。
+</Aside>
+
+### Linux 的正交组合
+
+```c
+// 三种屏蔽独立可组合 —— 按需选择，不多不少
+preempt_disable();          // 只禁抢占，中断照来
+local_bh_disable();         // 只禁软中断
+local_irq_disable();        // 只关本 CPU 硬中断
+
+// 锁的变体对应不同的「我需要防谁」
+spin_lock(&lock);           // 只防其他 CPU + 本 CPU 抢占
+spin_lock_bh(&lock);        // + 防本 CPU 软中断
+spin_lock_irqsave(&lock, flags);   // + 防本 CPU 硬中断
+```
+
+```c
+// 判断当前上下文
+if (in_hardirq())    { /* 硬中断处理中 */ }
+if (in_softirq())    { /* 软中断/bh 禁用中 */ }
+if (in_atomic())     { /* 不可睡眠 */ }
+if (preemptible())   { /* 可被抢占 */ }
+
+// 开发期断言：这个函数可能睡眠，不该在原子上下文调用
+might_sleep();
+```
+
+| | NT IRQL | Linux preempt_count |
+|---|---|---|
+| 概念数量 | **1 个数轴** | 3–4 个正交维度 |
+| 表达力 | 较粗（要禁抢占就必须到 `DISPATCH_LEVEL`，同时也屏蔽了低于它的中断） | **更细**（可以只禁抢占不关中断） |
+| 出错难度 | 规则明确，**工具可静态验证** | 靠 `might_sleep()` / lockdep **运行时**检查 |
+| 性能 | x64 上写 `CR8`，较快 | **更快**——只是一个 per-CPU 计数，无特权指令 |
+| 可分页性 | 与 IRQL 绑定 | 无关（内核内存本就不可分页） |
+
+<Verdict winner="tie">
+Linux 的方案**更细粒度、更快**；NT 的方案**更统一、更可验证**。
+这恰好呼应两者的整体哲学：NT 造工具验证第三方遵守契约，Linux 造工具运行时兜底。
+</Verdict>
+
+## 同步原语对照
+
+| 用途 | Windows | Linux |
+|---|---|---|
+| 自旋锁 | `KSPIN_LOCK`（隐含提到 `DISPATCH_LEVEL`） | `spinlock_t`；`raw_spinlock_t`（RT 下仍真自旋） |
+| 排队自旋锁 | In-stack queued spinlock | **qspinlock**（MCS 队列锁，4.2 起为默认实现） |
+| 读写自旋 | `EX_SPIN_LOCK` | `rwlock_t`（不推荐，写者饥饿）→ 多用 RCU / `seqlock` |
+| 可睡眠互斥 | `KMUTEX`、`FAST_MUTEX`、`ERESOURCE`（读写 + 递归） | `struct mutex`（乐观自旋 + 所有者跟踪）、`rw_semaphore` |
+| 信号量 | `KSEMAPHORE`（可分发对象） | `struct semaphore` |
+| 事件 | `KEVENT`（Notification / Synchronization） | `struct completion`、`wait_queue_head_t` |
+| 条件等待 | `KeWaitForMultipleObjects`（**统一等待异构对象**） | `wait_event()` 宏族（**不能跨类型**） |
+| 每 CPU 数据 | 手工数组 + `KeGetCurrentProcessorNumberEx` | **`DEFINE_PER_CPU` + `this_cpu_*`**（专门的段 + `gs:` 相对寻址） |
+| 无锁读 | `InterlockedXxx`、Slim R/W Lock | **RCU**、`seqlock`、`smp_load_acquire` |
+| 引用计数 | `ObReferenceObject`（对象管理器统一） | `refcount_t`（带溢出检测）、`kref`、**`percpu_ref`** |
+| 无锁栈/队列 | S-List（128 位 CAS 解 ABA） | `llist`、RCU list、`rhashtable`、`kfifo` |
+| 用户态等待 | `WaitOnAddress`（Win8+）、SRWLock、Critical Section | **futex**、`futex_waitv`（多地址等待） |
+
+## RCU：Linux 的独门武器
+
+**Read-Copy-Update** 是 Linux 最重要的可扩展性技术，NT **没有等价物**。
+
+<Mermaid
+  title="RCU：读侧零开销，写侧先发布新副本，等所有旧读者退出后再释放"
+  code={`
+sequenceDiagram
+  autonumber
+  participant R1 as 读者 CPU0
+  participant R2 as 读者 CPU1
+  participant W as 写者
+  participant G as RCU 回收
+  R1->>R1: rcu_read_lock()<br/>【非抢占内核下是空操作】
+  R1->>R1: p = rcu_dereference(gp)<br/>读旧版本
+  W->>W: q = kmalloc(); *q = *p; 修改 q
+  W->>W: rcu_assign_pointer(gp, q)<br/>【原子发布新版本】
+  Note over R2: 新读者从此看到新版本
+  R2->>R2: rcu_read_lock() → 读到 q
+  W->>G: call_rcu(&p->rcu, free_cb)
+  R1->>R1: rcu_read_unlock()
+  Note over G: 等待 grace period：<br/>所有【已开始】的读者都已退出
+  G->>G: 现在才 kfree(p)
+`}
+/>
+
+```c title="RCU 的读侧：在非抢占内核里字面上是零成本"
+// 读侧 —— 无锁、无原子操作、无缓存行争用、完全可扩展
+rcu_read_lock();                            // 展开后 ≈ preempt_disable()
+struct config *c = rcu_dereference(g_config);
+use(c->value);
+rcu_read_unlock();                          // ≈ preempt_enable()
+
+// 写侧 —— 复制、修改、原子替换、延后释放
+struct config *new = kmalloc(sizeof(*new), GFP_KERNEL);
+*new = *old;
+new->value = 42;
+rcu_assign_pointer(g_config, new);          // 内含 release 屏障
+call_rcu(&old->rcu_head, free_config);      // grace period 后异步释放
+// 或者同步等待： synchronize_rcu(); kfree(old);
+```
+
+适用于**读远多于写**的场景：路由表、dentry cache、模块列表、`task_struct` 遍历、
+fd 表、netfilter 规则、cgroup 层次……
+
+变体：`srcu`（可睡眠读者）、`tasks_rcu`（用于 livepatch / tracing 的静态调用）。
+
+<Verdict winner="linux" label="这是高核心数可扩展性差异的最大单一技术因素">
+**为什么 NT 没有 RCU？**
+一方面是历史——RCU 在 Linux 2.5（2002）才引入，NT 那时架构已定。
+另一方面，NT 的**对象管理器统一引用计数**在语义上占据了这个生态位。
+
+但引用计数是有代价的：每次对象访问都要**原子递增/递减**，
+在多核上这是**缓存行乒乓**的主要来源。核心数越多，代价越大。
+
+微软的部分回应：cache-aware pushlock、per-CPU 引用计数优化、
+Windows 10 后期在部分热路径上的无锁改造——但**没有通用的 RCU 框架**。
+</Verdict>
+
+## 死锁检测：lockdep 的碾压性优势
+
+<Compare>
+<Fragment slot="nt">
+
+**Driver Verifier 的死锁检测**
+
+记录锁获取顺序图，检测潜在的循环等待。
+
+覆盖：自旋锁、fast mutex、ERESOURCE。
+
+可用，但覆盖面与报告质量有限。
+
+</Fragment>
+<Fragment slot="linux">
+
+**lockdep**（`CONFIG_PROVE_LOCKING`）
+
+运行时构建**锁类**的依赖图，一旦出现潜在循环立刻报警——
+**即使死锁从未实际发生。**
+
+覆盖：所有锁类型 + 中断上下文规则 + RCU 使用规则 + 软中断/硬中断安全性。
+
+</Fragment>
+</Compare>
+
+```text title="lockdep 报告：它抓到的是「会死锁」，不是「已死锁」"
+=====================================================
+WARNING: HARDIRQ-safe -> HARDIRQ-unsafe lock order detected
+6.11.0 #1 Not tainted
+-----------------------------------------------------
+kworker/2:1/89 [HC0[0]:SC0[0]:HE0:SE1] is trying to acquire:
+ ffff8881045a2018 (&dev->tx_lock){+.+.}-{2:2}, at: my_xmit+0x2c/0x180
+
+and this task is already holding:
+ ffff8881045a2058 (&dev->stats_lock){-.-.}-{2:2}, at: my_stats+0x18/0x90
+
+which would create a new lock dependency:
+ (&dev->stats_lock){-.-.} -> (&dev->tx_lock){+.+.}
+
+but this new dependency connects a HARDIRQ-irq-safe lock:
+ (&dev->stats_lock){-.-.}
+... which became HARDIRQ-irq-safe at:
+  my_isr+0x40/0xc0
+
+to a HARDIRQ-irq-unsafe lock:
+ (&dev->tx_lock){+.+.}
+...
+```
+
+<Verdict winner="linux">
+上面这份报告说的是：「你在中断上下文用过 `stats_lock`，
+而现在在进程上下文持有它时又去拿 `tx_lock`，且 `tx_lock` 从未关中断持有过——
+如果此刻中断打进来就会死锁。」
+
+**这个死锁从未发生过**，但 lockdep 证明了它一定会发生。
+Windows 无等价能力，这是 Linux 内核质量的重要支柱。
+</Verdict>
+
+## 内存模型与数据竞争
+
+| | Windows | Linux |
+|---|---|---|
+| 形式化模型 | **无公开的形式化内存模型**；文档描述 `MemoryBarrier()`、`Interlocked*` 隐含全屏障 | **LKMM**（Linux Kernel Memory Model），`tools/memory-model/` 下有 `herd7` 可执行的形式化规范 |
+| 屏障 | `KeMemoryBarrier`、`_ReadWriteBarrier` | `smp_mb/rmb/wmb`、`smp_load_acquire` / `smp_store_release`、`READ_ONCE` / `WRITE_ONCE` |
+| 竞争检测 | 无（Driver Verifier 部分覆盖） | **KCSAN**（Kernel Concurrency Sanitizer），基于采样断点的动态竞争检测 |
+
+```text title="LKMM：可以用机器证明一个无锁算法是否正确"
+C MP+fencewmbonceonce+addronceonce
+
+{}
+
+P0(int *x, int *y)
+{
+    WRITE_ONCE(*x, 1);
+    smp_wmb();
+    WRITE_ONCE(*y, 1);
+}
+
+P1(int *x, int *y)
+{
+    int r0, r1;
+    r0 = READ_ONCE(*y);
+    r1 = READ_ONCE(*x);
+}
+
+exists (1:r0=1 /\ 1:r1=0)
+```
+
+```bash
+$ herd7 -conf linux-kernel.cfg MP+fencewmbonceonce+addronceonce.litmus
+Test MP+fencewmbonceonce+addronceonce Allowed
+States 3
+1:r0=0; 1:r1=0;
+1:r0=0; 1:r1=1;
+1:r0=1; 1:r1=1;
+No                     # ← 证明了「读到 y=1 但 x=0」在所有支持架构上都不可能
+```
+
+<Verdict winner="linux">
+Linux 拥有一个**可机器验证的内核内存模型**，社区可以用 litmus test
+证明一个无锁算法在所有支持架构上正确。这在工业级操作系统里是罕见的严谨度。
+Windows 没有公开的等价物。
+</Verdict>
+
+## 可扩展性：高核心数下的表现
+
+<Compare title="两条走向细粒度的路">
+<Fragment slot="nt">
+
+- 从 NT 3.1（1993）起就是 **SMP 内核**，无 BKL 阶段。
+- 但到 **Windows 7 / Server 2008 R2** 才引入**每 CPU 就绪队列**
+  （之前是全局队列 + 全局 dispatcher 锁）。
+- 同期才支持 >64 逻辑处理器，用**处理器组（processor group）**绕过
+  64 位亲和掩码的限制。
+
+```c
+// 处理器组是至今遗留的 API 复杂度
+GROUP_AFFINITY ga = { .Mask = 0xFF, .Group = 1 };
+SetThreadGroupAffinity(hThread, &ga, NULL);
+// 老程序用 SetThreadAffinityMask 只能看到组 0 的 64 个 CPU
+```
+
+</Fragment>
+<Fragment slot="linux">
+
+- 2.0（1996）用 **BKL**（大内核锁）起步——一把锁保护整个内核。
+- 2.6（2003）开始真正细粒度化。
+- **BKL 到 2.6.39（2011）才彻底删除**。
+- 之后在 SGI（Altix 4096 核）、IBM、Google、Meta 的推动下持续优化：
+  **RCU + per-CPU + 无锁路径**成为标配。
+
+```c
+// per-CPU 变量：无锁、无争用的常见模式
+DEFINE_PER_CPU(struct my_stats, my_stats);
+
+void bump(void) {
+    struct my_stats *s = get_cpu_ptr(&my_stats);
+    s->count++;              // 本 CPU 独占，无需任何原子操作
+    put_cpu_ptr(&my_stats);
+}
+```
+
+</Fragment>
+</Compare>
+
+<Verdict winner="linux" label="高核心数（>64）下 Linux 通常更强">
+| 场景 | 观察 |
+|---|---|
+| 高核心数内核可扩展性 | **Linux** —— RCU、per-CPU、无锁路径更彻底 |
+| 单线程 syscall 延迟 | 接近；NT 因对象管理器句柄解析 + 安全检查略长 |
+| 高 IOPS 存储路径 | **Linux**（io_uring + blk-mq） |
+| 网络包处理 | **Linux**（XDP / AF_XDP / NAPI） |
+| 桌面交互响应 | **NT** —— 优先级提升与前台调整是专门为此调优的 |
+
+Windows 的**处理器组**至今是应用兼容性负担。Win11 起默认让进程跨组可见，
+但生态适配仍不彻底。
+</Verdict>
+
+## 用户态同步
+
+| | Windows | Linux |
+|---|---|---|
+| 基础原语 | `WaitOnAddress` / `WakeByAddressSingle`（Win8+） | **futex**（1999 起），几乎所有用户态同步的基石 |
+| 互斥 | `CRITICAL_SECTION`（进程内，先自旋后入内核）、`SRWLOCK`、`Mutex` 对象（跨进程） | `pthread_mutex`（NORMAL/RECURSIVE/ERRORCHECK/**PI**） |
+| **优先级继承** | ❌ **无** | ✅ **`FUTEX_LOCK_PI`** + `PTHREAD_PRIO_INHERIT` |
+| 条件变量 | `CONDITION_VARIABLE`（Vista+） | `pthread_cond_t`（基于 futex） |
+| 跨进程 | 命名内核对象（带 ACL） | 共享内存中的 futex + `PROCESS_SHARED` |
+| 持有者死亡 | Mutex 的 abandoned 状态 → `WAIT_ABANDONED` | **robust futex**（`set_robust_list`）→ `FUTEX_OWNER_DIED` |
+
+```c title="Linux：优先级继承是硬实时的必要条件"
+pthread_mutexattr_t attr;
+pthread_mutexattr_init(&attr);
+pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+pthread_mutex_init(&lock, &attr);
+
+// 现在，若低优先级线程持有 lock 而高优先级线程等待，
+// 内核会【临时把持有者提到等待者的优先级】，
+// 防止中优先级线程插队造成无界优先级反转。
+```
+
+<Verdict winner="linux">
+Windows **没有用户态优先级继承**，只有 Balance Set Manager 的 4 秒饥饿救援——
+那是一个粗糙的兜底，不能提供有界的反转时长。
+
+这从根本上限制了 NT 的实时能力：**火星探路者号那个著名的优先级反转 bug，
+在 Windows 上没有 PI 这种原理性的解法。**
+</Verdict>
+
+<Aside type="tip" title="下一篇">
+[07 · 安全模型](/NTlinux/security/) —— Token/ACL 的精细 DAC
+vs LSM 的强大 MAC，以及 VBS 与 seccomp 各自的独门能力。
+</Aside>

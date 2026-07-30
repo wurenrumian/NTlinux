@@ -1,0 +1,107 @@
+---
+interface Props {
+  /** Mermaid 图定义源码 */
+  code: string;
+  /** 图注 */
+  title?: string;
+}
+const { code, title } = Astro.props;
+---
+
+<figure class="mermaid-figure">
+  <div class="mermaid-scroll">
+    <div class="mermaid-render" aria-busy="true"></div>
+  </div>
+  <pre class="mermaid-source" hidden>{code}</pre>
+  {title && <figcaption>{title}</figcaption>}
+</figure>
+
+<script>
+  import mermaid from 'mermaid';
+
+  const LIGHT = {
+    primaryColor: '#eef2ff',
+    primaryTextColor: '#1e293b',
+    primaryBorderColor: '#6366f1',
+    lineColor: '#64748b',
+    secondaryColor: '#fef3c7',
+    tertiaryColor: '#f1f5f9',
+    background: '#ffffff',
+    mainBkg: '#eef2ff',
+    nodeBorder: '#6366f1',
+    clusterBkg: '#f8fafc',
+    clusterBorder: '#cbd5e1',
+    titleColor: '#0f172a',
+    edgeLabelBackground: '#ffffff',
+    textColor: '#1e293b',
+  };
+
+  const DARK = {
+    primaryColor: '#1e293b',
+    primaryTextColor: '#e2e8f0',
+    primaryBorderColor: '#818cf8',
+    lineColor: '#94a3b8',
+    secondaryColor: '#422006',
+    tertiaryColor: '#0f172a',
+    background: '#0b1120',
+    mainBkg: '#1e293b',
+    nodeBorder: '#818cf8',
+    clusterBkg: '#111827',
+    clusterBorder: '#334155',
+    titleColor: '#f1f5f9',
+    edgeLabelBackground: '#0f172a',
+    textColor: '#e2e8f0',
+  };
+
+  let counter = 0;
+
+  function currentTheme(): 'dark' | 'light' {
+    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  }
+
+  async function renderAll() {
+    const figures = document.querySelectorAll<HTMLElement>('.mermaid-figure');
+    if (figures.length === 0) return;
+
+    const dark = currentTheme() === 'dark';
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: 'base',
+      darkMode: dark,
+      themeVariables: dark ? DARK : LIGHT,
+      fontFamily:
+        'ui-sans-serif, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif',
+      fontSize: 14,
+      flowchart: { curve: 'basis', padding: 14, useMaxWidth: true },
+      sequence: { useMaxWidth: true },
+    });
+
+    for (const fig of figures) {
+      const src = fig.querySelector<HTMLPreElement>('.mermaid-source');
+      const target = fig.querySelector<HTMLElement>('.mermaid-render');
+      if (!src || !target) continue;
+      const code = src.textContent ?? '';
+      try {
+        const { svg } = await mermaid.render(`mmd-${counter++}`, code);
+        target.innerHTML = svg;
+        target.removeAttribute('aria-busy');
+      } catch (err) {
+        target.innerHTML = `<pre class="mermaid-error">图渲染失败：${
+          err instanceof Error ? err.message : String(err)
+        }</pre>`;
+        target.removeAttribute('aria-busy');
+      }
+    }
+  }
+
+  renderAll();
+
+  // Starlight 的主题切换会改写 <html data-theme>，需要重绘以匹配配色
+  new MutationObserver((records) => {
+    if (records.some((r) => r.attributeName === 'data-theme')) renderAll();
+  }).observe(document.documentElement, { attributes: true });
+
+  // 视图切换（Astro ViewTransitions / 客户端导航）后重绘
+  document.addEventListener('astro:page-load', renderAll);
+</script>

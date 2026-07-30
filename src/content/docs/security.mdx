@@ -1,0 +1,378 @@
+---
+title: 07 · 安全模型
+description: Token/SID/ACL vs cred/UID/LSM、沙箱、代码完整性、VBS vs seccomp、审计
+sidebar:
+  order: 7
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## 主体：Token vs cred
+
+<Compare>
+<Fragment slot="nt">
+
+每个进程/线程带一个 **Token 对象**，内容远比 UNIX 的 UID 丰富：
+
+```c
+Token {
+    User SID              // S-1-5-21-<domain>-<rid>
+    Group SIDs[]          // 每个带属性：Enabled / UseForDenyOnly / Mandatory
+    Privileges[]          // 30+ 种，【默认多数禁用，需显式启用】
+                          //   SeDebugPrivilege / SeBackupPrivilege
+                          //   SeLoadDriverPrivilege / SeTcbPrivilege
+    Default DACL          // 新建对象的默认 ACL
+    Integrity Level       // Untrusted/Low/Medium/High/System
+    Token Type            // Primary（进程）/ Impersonation（线程冒充）
+    Impersonation Level   // Anonymous/Identification/Impersonation/Delegation
+    Restricting SIDs[]    // 受限令牌（sandbox）
+    AppContainer SID + Capabilities[]
+    Logon Session ID
+    Claims[]              // 动态访问控制（Win8+）
+}
+```
+
+**SID 是全局唯一的**（含域/机器标识 + RID），而非本地整数——
+这使得**跨机器/跨域**的权限判定天然成立，是 AD 域环境的基础。
+
+</Fragment>
+<Fragment slot="linux">
+
+```c
+struct cred {
+    kuid_t  uid, gid;            // 真实
+    kuid_t  suid, sgid;          // 保存的 set-user-ID
+    kuid_t  euid, egid;          // 有效（用于权限检查）
+    kuid_t  fsuid, fsgid;        // 文件系统访问用（NFS 历史遗留）
+    struct group_info *group_info;
+
+    // POSIX capabilities：把 root 的全能拆成 ~40 个能力位
+    kernel_cap_t cap_inheritable, cap_permitted, cap_effective;
+    kernel_cap_t cap_bset, cap_ambient;
+
+    struct user_namespace *user_ns;
+    void *security;              // LSM 私有数据（SELinux 上下文等）
+};
+```
+
+```bash
+$ capsh --print | head -3
+Current: cap_net_bind_service,cap_net_admin=ep
+Bounding set: cap_chown,cap_dac_override,...
+# CAP_SYS_ADMIN 臭名昭著 —— 塞了太多东西，几乎等同 root
+```
+
+**UID 是 32 位整数，仅本地有意义**——NFS 跨机器就出问题，需要 idmap。
+
+</Fragment>
+</Compare>
+
+| | Windows | Linux |
+|---|---|---|
+| 标识符 | SID：全局唯一、含域信息、可变长 | UID：32 位整数，仅本地有意义 |
+| 特权模型 | Privilege（30+），**默认禁用需显式启用** | Capability（40+），**在 effective 集里就生效** |
+| 超级用户 | Administrator 也受 UAC 限制（默认拿「过滤令牌」）；真正全能的是 SYSTEM / TrustedInstaller | **UID 0 绕过绝大多数检查** |
+| 身份切换 | **线程级冒充**（`ImpersonateLoggedOnUser`） | 进程级（`setresuid`），**无线程级等价物** |
+
+```c title="NT 独有：线程级冒充——服务临时「变成」客户端来做检查"
+// SMB 服务器 / RPC 服务 / IIS 的核心机制
+ImpersonateNamedPipeClient(hPipe);     // 本线程现在是客户端身份
+    HANDLE h = CreateFileW(path, ...); // ← 用客户端权限做访问检查
+    DoWork(h);
+RevertToSelf();                        // 恢复服务自身身份
+```
+
+<Verdict winner="nt" label="跨机器身份与线程级冒充">
+Linux 没有 `impersonate` 这样的框架 API。用户态服务通常用 `SCM_CREDENTIALS`
+拿到客户端的 UID 后**自己判断**——把安全决策从内核推给了应用，容易出错。
+</Verdict>
+
+## 客体：ACL vs 权限位 + LSM
+
+### Windows：每个内核对象都带安全描述符
+
+<Mermaid
+  title="NT 的访问检查：在 open 时做一次，结果存进句柄"
+  code={`
+flowchart TB
+  A["CreateFile / OpenProcess / …<br/>请求 DesiredAccess"] --> B["对象管理器解析名字"]
+  B --> C["<b>SeAccessCheck</b>"]
+  C --> D{"完整性级别<br/>够高吗?"}
+  D -->|否| DENY["拒绝"]
+  D -->|是| E["遍历 DACL 的 ACE 列表<br/><i>按顺序，Deny 在前</i>"]
+  E --> F{"匹配到<br/>ACCESS_DENIED?"}
+  F -->|是| DENY
+  F -->|否| G["累积 ACCESS_ALLOWED 的位"]
+  G --> H{"覆盖了<br/>请求的所有位?"}
+  H -->|否| DENY
+  H -->|是| I["<b>授予</b><br/>把 GrantedAccess 掩码存进句柄"]
+  I --> J["后续操作只校验句柄掩码<br/><i>不再查 ACL</i>"]
+  E -.-> SACL["同时按 SACL 生成审计事件"]
+  classDef ok fill:#dcfce7,stroke:#16a34a
+  classDef bad fill:#fee2e2,stroke:#dc2626
+  class I,J ok
+  class DENY bad
+`}
+/>
+
+```c title="ACE：细粒度到每种对象类型的具体操作"
+ACE {
+    Type:       ACCESS_ALLOWED / ACCESS_DENIED / OBJECT_ALLOWED / CALLBACK_*
+    Flags:      CONTAINER_INHERIT | OBJECT_INHERIT | INHERIT_ONLY | NO_PROPAGATE
+    AccessMask: 32 位（16 个特定权限 + 5 标准 + 4 通用 + MAXIMUM_ALLOWED）
+    SID
+    [Conditional expression]   // Win8+：(@User.Department == "Finance")
+}
+```
+
+**每种对象类型定义自己的权限位**：
+
+```c
+// 文件
+FILE_READ_DATA | FILE_WRITE_ATTRIBUTES | FILE_EXECUTE | FILE_DELETE_CHILD
+// 进程 —— 注意粒度
+PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD |
+PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+// 注册表键
+KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_ENUMERATE_SUB_KEYS
+```
+
+<Aside type="note" title="「open 时检查一次」的语义后果">
+访问检查在 `open` 时做一次，结果（授予的访问掩码）存进句柄。
+后续操作只校验句柄的掩码，**不再重新查 ACL**。
+
+这既快又有明确后果：**改了 ACL 不影响已打开的句柄**。
+Linux 每次操作都过 LSM 钩子（有 `avc` 缓存加速），因此改策略立刻生效。
+</Aside>
+
+### Linux：三段权限位 + ACL + LSM
+
+```bash
+# 1. 传统 rwxrwxrwx —— 极简，覆盖 95% 场景
+$ ls -l config.json
+-rw-r----- 1 app app 1024 Jul 29 20:00 config.json
+
+# 2. POSIX ACL —— 补充命名用户/组，但【没有 Deny ACE】
+$ setfacl -m u:backup:r-- config.json
+$ getfacl config.json
+user::rw-
+user:backup:r--
+group::r--
+mask::r--
+other::---
+
+# 3. LSM —— 真正的强制访问控制
+$ ls -Z config.json
+system_u:object_r:app_conf_t:s0 config.json
+```
+
+**LSM（Linux Security Modules）** 是 Linux 真正的强项：内核在 ~250 个安全敏感点
+调用钩子，模块可堆叠。
+
+| LSM | 模型 | 使用方 |
+|---|---|---|
+| **SELinux** | 类型强制（TE）+ RBAC + MLS，标签 `user:role:type:level` | RHEL、Android |
+| **AppArmor** | 基于**路径**的 profile，人类可读 | Ubuntu、SUSE |
+| **Landlock** | **无特权进程可自我沙箱化**（5.13+），不需要 root 也不需要策略文件 | 应用自用 |
+| **BPF LSM** | 用 eBPF 写策略（5.7+），**运行时可加载** | Tetragon 等 |
+| **IMA / EVM** | 完整性度量与验证（配合 TPM） | 可信启动 |
+| **lockdown** | 限制 root 修改内核（配合 Secure Boot） | 发行版默认 |
+| Yama | 限制 `ptrace` 范围 | 通用加固 |
+
+```c title="Landlock：任何进程都能给自己上锁——Linux 独有的方向"
+struct landlock_ruleset_attr attr = {
+    .handled_access_fs = LANDLOCK_ACCESS_FS_WRITE_FILE |
+                         LANDLOCK_ACCESS_FS_REMOVE_FILE |
+                         LANDLOCK_ACCESS_FS_EXECUTE,
+};
+int rs = landlock_create_ruleset(&attr, sizeof(attr), 0);
+
+// 只允许写 /tmp/work
+struct landlock_path_beneath_attr pb = {
+    .allowed_access = LANDLOCK_ACCESS_FS_WRITE_FILE,
+    .parent_fd = open("/tmp/work", O_PATH | O_CLOEXEC),
+};
+landlock_add_rule(rs, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
+
+prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+landlock_restrict_self(rs, 0);       // ← 从此不可逆，子进程只会更严
+```
+
+| 维度 | Windows | Linux |
+|---|---|---|
+| DAC 表达力 | **强**：Deny ACE、细粒度权限位、自动继承、条件 ACE、**跨对象类型统一** | 弱（权限位）到中（POSIX ACL，无 Deny） |
+| MAC | 完整性级别（IL）——简单实用，主要用于浏览器沙箱与 UAC | **SELinux / AppArmor** —— 远更强大灵活 |
+| 覆盖范围 | 文件、注册表、进程、线程、服务、共享、打印机、AD 对象——**统一模型** | 文件为主；非文件对象靠 LSM 钩子补 |
+| 策略来源 | 对象自身携带 ACL（**分布式**） | 集中式策略或路径 profile |
+| 可编程性 | 无（除非写驱动） | **eBPF LSM**，运行时可加载 |
+
+<Verdict winner="tie">
+Windows 的 **DAC 更精细统一**；Linux 的 **MAC 更强大灵活**。
+
+Windows 的完整性级别是「够用就好」的实用主义；
+SELinux 是「完全可表达」的学院派——代价是**几乎没人能手写正确的策略**。
+</Verdict>
+
+## 沙箱与隔离
+
+<Compare>
+<Fragment slot="nt">
+
+| 机制 | 说明 |
+|---|---|
+| **受限令牌** | 加 Restricting SID，访问检查需**同时**通过两轮 |
+| **完整性级别** | Low IL 进程写不了 Medium IL 对象 |
+| **AppContainer** | 每个应用一个 SID + capability 列表，自动隔离文件/注册表/网络 |
+| **Job Object** | 限制资源 + UI 操作 + 进程创建 |
+| **Windows Sandbox** | 基于 Hyper-V 容器的一次性桌面 |
+| **进程缓解策略** | DEP、强制 ASLR、**ACG**（动态代码禁止）、子进程禁止、**只加载 MS 签名 DLL**、CFG |
+
+```c
+PROCESS_MITIGATION_DYNAMIC_CODE_POLICY p = {0};
+p.ProhibitDynamicCode = 1;    // 进程再也不能 VirtualAlloc(PAGE_EXECUTE)
+SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &p, sizeof(p));
+```
+
+**声明式**：给一个受限令牌，内核按客体的 ACL 判定。
+
+</Fragment>
+<Fragment slot="linux">
+
+| 机制 | 说明 |
+|---|---|
+| **seccomp-BPF** | 用 BPF 过滤 syscall（按号 + 参数），返回 kill/errno/trap/**user_notif** |
+| **namespaces** | pid/mnt/net/ipc/uts/user/cgroup/time |
+| **user namespace** | **无特权用户可在其中当 root** —— rootless 容器的基础 |
+| **cgroup v2** | 资源限制 + `cgroup.kill` + BPF 附着点 |
+| **Landlock** | 无特权路径/网络限制，可嵌套 |
+| **gVisor / Kata** | 用户态内核 / 轻量 VM，强隔离 |
+
+```c
+// seccomp：直接封掉整个内核攻击面
+struct sock_filter filter[] = {
+    BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, __NR_read,  4, 0),
+    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, __NR_write, 3, 0),
+    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, __NR_exit,  2, 0),
+    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, __NR_exit_group, 1, 0),
+    BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
+    BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
+};
+struct sock_fprog prog = { .len = 7, .filter = filter };
+prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+// 从此这个进程只能用 4 个 syscall
+```
+
+**能力削减式**：关掉 syscall、隔离命名空间、限制路径。
+
+</Fragment>
+</Compare>
+
+<Verdict winner="linux" label="seccomp 是 Linux 独有的强力手段">
+「这个进程只能用这 40 个 syscall」——**直接封掉整个内核攻击面**。
+Docker 默认封禁 ~44 个，Chrome 渲染进程只留几十个。
+
+Windows 没有 syscall 粒度的过滤（ACG 和 Binary Signature Policy 是别的维度）。
+</Verdict>
+
+<Verdict winner="nt" label="但 Windows 的开箱即用体验更好">
+AppContainer 一开就有完整的文件/注册表/网络隔离；
+Linux 需要拼装 seccomp + namespace + cgroup + LSM——这套拼装的结果，
+就是一个容器运行时。
+</Verdict>
+
+## 代码完整性与启动链
+
+| | Windows | Linux |
+|---|---|---|
+| Secure Boot | UEFI Secure Boot（微软 CA 事实上控制 x86 生态签名） | UEFI Secure Boot + **shim**（发行版签名的一级引导器） |
+| 内核模块签名 | **强制**：x64 内核驱动必须 WHQL/EV 签名，Win10 1607+ 必须走 Dev Portal | 可选：`CONFIG_MODULE_SIG_FORCE`；Secure Boot 下由 `lockdown` LSM 强制 |
+| **运行时代码完整性** | **HVCI / 内存完整性** —— hypervisor 在 VTL1 强制内核页 W^X 与签名 | `STRICT_MODULE_RWX`；**无 hypervisor 强制** |
+| 用户态白名单 | **WDAC** / AppLocker | **IMA appraisal**、`fs-verity`（文件级 Merkle 树）、`dm-verity`（块级） |
+| 凭据保护 | **Credential Guard** —— LSASS 的秘密移入 VTL1 隔离进程 | 无等价物（keyring + TPM，但无 hypervisor 隔离） |
+| 度量启动 | Measured Boot + TPM + Device Health Attestation | IMA + TPM PCR + Keylime |
+
+<Mermaid
+  title="VBS/VTL：用 hypervisor 造出比 ring0 更高的信任级——NT 在架构上的重要创新"
+  code={`
+flowchart TB
+  HV["<b>Hyper-V Hypervisor</b> (ring -1)"]
+  subgraph VTL1["VTL1 —— Secure World（更高信任级）"]
+    SK["securekernel.exe<br/><b>Secure Kernel</b>"]
+    CI["代码完整性判定<br/>(HVCI)"]
+    LSAISO["LSAIso trustlet<br/><b>Credential Guard</b><br/>域凭据在这里"]
+  end
+  subgraph VTL0["VTL0 —— Normal World（普通 Windows）"]
+    NTK["ntoskrnl.exe (ring 0)<br/><i>即使被完全攻破…</i>"]
+    APP["用户态进程 (ring 3)"]
+  end
+  HV --> VTL1
+  HV --> VTL0
+  NTK -->|"申请把某页设为可执行"| CI
+  CI -->|"校验签名后才批准"| NTK
+  NTK -.->|"读不到明文凭据"| LSAISO
+  classDef sec fill:#dcfce7,stroke:#16a34a,stroke-width:2px
+  classDef norm fill:#eef2ff,stroke:#6366f1
+  classDef hv fill:#4f46e5,stroke:#3730a3,color:#fff
+  class VTL1,SK,CI,LSAISO sec
+  class VTL0,NTK,APP norm
+  class HV hv
+`}
+/>
+
+<Verdict winner="nt" label="VBS 是 NT 近十年最重要的架构创新">
+把最敏感的东西（代码完整性判定、凭据、内核 CFG 位图）放进比内核更高特权的 VTL1。
+**即使内核被 ring0 攻破，攻击者也无法注入未签名代码或读取域凭据**——
+Mimikatz 类攻击对启用 Credential Guard 的机器直接失效。
+
+Linux 主线**没有等价的默认方案**，因为 Linux 不预设自己运行在 hypervisor 之上，
+也不预设有单一信任根。对应能力在 Android（pKVM）、ChromeOS、
+以及机密计算（SEV-SNP / TDX）方向以不同形态存在。
+</Verdict>
+
+## 漏洞与缓解面
+
+| | Windows | Linux |
+|---|---|---|
+| 主要攻击面 | **`win32k.sys`**（GDI/USER，历史上 CVE 最密集）、字体解析、图形驱动、打印后台（PrintNightmare） | **eBPF 验证器**、`io_uring`、**user namespace**（大量提权）、netfilter、挂载不信任文件系统镜像 |
+| 面积缩减 | Win32k syscall 过滤（浏览器用）、字体移出内核（Win10）、推广 UMDF | `unprivileged_userns_clone=0`、`unprivileged_bpf_disabled=1`、seccomp |
+| 补丁节奏 | 每月补丁日；细节在 CVE 公开前不披露 | **持续、公开**；stable 每周多次。2024 年起内核成为 CNA 并大量分配 CVE |
+| 可审计性 | 闭源，靠逆向与微软披露 | **完全开源**（攻击者也能审计） |
+| 热补丁 | Hotpatching（Server 2022+/Azure/Win11 Ent 订阅） | **livepatch / kpatch**（主线，成熟且免费） |
+
+```bash title="Linux：内核热补丁是主线能力"
+# 构建一个 livepatch 模块，无需重启修复漏洞
+insmod livepatch-CVE-2025-xxxxx.ko
+cat /sys/kernel/livepatch/livepatch_cve/enabled   # 1
+```
+
+<Verdict winner="tie">
+「开源更安全还是闭源更安全」没有定论，但两个可观察的事实：
+
+- Linux 的漏洞**发现和修复都更快更公开**。
+- Windows 的漏洞**利用门槛因 HVCI / CFG / Credential Guard 等 hypervisor 级缓解而更高**——
+  在启用这些功能的配置下。注意这个前提：默认配置与企业加固配置差别很大。
+</Verdict>
+
+## 审计
+
+| | Windows | Linux |
+|---|---|---|
+| 框架 | **SACL 内建于每个对象的安全描述符**；事件写入安全事件日志（EVTX） | **auditd**，规则基于 syscall / 路径 watch |
+| 粒度 | 按对象 + 按访问类型（「审计谁读了这个文件」） | 按 syscall + 路径 watch |
+| 集成度 | 与 ACL **同一套模型**，配置一致 | 独立子系统，规则语法与 DAC/MAC 无关 |
+| 现代替代 | ETW + **Sysmon**（社区事实标准） | **eBPF**（Falco、Tetragon、Tracee），比 auditd 更灵活低开销 |
+
+<Verdict winner="tie">
+Windows 的审计因为**与对象安全模型统一**而更自然——给文件加一条审计 ACE 即可。
+Linux 的 auditd 长期被诟病性能与可用性，**eBPF 正在取代它**。
+</Verdict>
+
+<Aside type="tip" title="下一篇">
+[08 · 系统调用与 ABI](/NTlinux/syscall-abi/) —— 全书的主线：
+稳定契约放在哪一层，以及 WSL 与 Wine 的镜像对称。
+</Aside>

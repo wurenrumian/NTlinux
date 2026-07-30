@@ -1,0 +1,255 @@
+---
+title: 09 · 虚拟化与容器
+description: Hyper-V/VTL vs KVM、机密计算、为什么 Windows 容器重 100 倍、WSL 的教训
+sidebar:
+  order: 9
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## Hypervisor 架构
+
+<Compare>
+<Fragment slot="nt">
+
+**Hyper-V：Type-1，在内核之下**
+
+```
+┌─────────────────────────────────────┐
+│  Hyper-V Hypervisor (hvix64.exe)    │ ring -1
+│  最先启动，NT 内核在它之上运行       │
+├──────────┬──────────┬───────────────┤
+│ 根分区    │ 子分区 1  │ 子分区 2      │
+│ Windows  │ Win/Linux│ Linux         │
+│ + VMBus  │ + 集成服务│ + VMBus       │
+│ + VMMS   │          │               │
+│ + 全部驱动│          │               │
+└──────────┴──────────┴───────────────┘
+```
+
+<Aside type="caution">
+**一旦启用 Hyper-V（或 VBS / WSL2 / Windows 沙箱 / Credential Guard），
+主 Windows 本身就变成了一个 VM**（根分区）——只是拥有设备访问特权。
+</Aside>
+
+</Fragment>
+<Fragment slot="linux">
+
+**KVM：内核模块，Linux 本身就是 hypervisor**
+
+```
+┌─────────────────────────────────────┐
+│ 用户态: QEMU / Firecracker /         │
+│         cloud-hypervisor / crosvm    │
+│        （设备模型、生命周期、迁移）    │
+├─────────────────────────────────────┤
+│ Linux 内核 + kvm.ko + kvm-intel.ko   │
+│  /dev/kvm 的 ioctl：                 │
+│    KVM_CREATE_VM / VCPU / KVM_RUN    │
+│  内核只做 VMX/SVM、EPT/NPT、中断虚拟化│
+├─────────────────────────────────────┤
+│ 硬件                                 │
+└─────────────────────────────────────┘
+```
+
+**vCPU 就是一个普通的 Linux 线程**，因此直接复用 Linux 的调度器、
+cgroup、NUMA、内存管理。
+
+</Fragment>
+</Compare>
+
+```c title="KVM 的核心：一个 vCPU 就是一个阻塞的 ioctl"
+int kvm  = open("/dev/kvm", O_RDWR);
+int vmfd = ioctl(kvm,  KVM_CREATE_VM, 0);
+int vcpu = ioctl(vmfd, KVM_CREATE_VCPU, 0);
+
+struct kvm_run *run = mmap(NULL, run_size, PROT_READ|PROT_WRITE,
+                           MAP_SHARED, vcpu, 0);
+for (;;) {
+    ioctl(vcpu, KVM_RUN, 0);        // ← 阻塞，直到 guest 退出
+                                    //   这个线程受 CFS/EEVDF 调度、
+                                    //   受 cgroup 限流、可被 taskset 绑核
+    switch (run->exit_reason) {
+    case KVM_EXIT_IO:     handle_pio(run);  break;   // 设备模型在用户态
+    case KVM_EXIT_MMIO:   handle_mmio(run); break;
+    case KVM_EXIT_HLT:    return 0;
+    }
+}
+```
+
+| 维度 | Hyper-V | KVM |
+|---|---|---|
+| 结构 | Type-1，独立 hypervisor 二进制 | 内核模块，Linux 就是 hypervisor |
+| 调度 vCPU | Hyper-V 自己的调度器（classic / core / root） | **Linux 调度器**（EEVDF、cgroup、SCHED_DEADLINE 全可用） |
+| 内存管理 | Hyper-V 自己管，动态内存（气球 + 热添加） | **Linux MM**（THP、KSM、memcg、swap 全可用于 guest 内存） |
+| 设备模型 | 根分区的 VSP（**内核态驱动**） | **用户态**（QEMU/Firecracker），可 vhost 加速 |
+| TCB 大小 | hypervisor 本体较小，不含文件系统/网络栈/驱动 | **整个 Linux 内核在 hypervisor 特权级** |
+| 独特能力 | **VTL / VSM**（同分区内特权分层，支撑 VBS） | 嵌套虚拟化成熟、live migration、CPU 型号伪装、SEV/TDX |
+| 生态 | Azure、Windows Server、WSL2、Windows Sandbox | **所有主流公有云**、OpenStack、Proxmox、oVirt |
+
+<Verdict winner="nt" label="架构安全性论点">
+Hyper-V 的 **TCB（可信计算基）更小**——hypervisor 本体不含文件系统、网络栈、驱动。
+KVM 的 TCB 是**整个 Linux 内核**（数百万行运行在最高特权级）。
+
+这正是 **pKVM**（Android 的 protected KVM）试图解决的问题：
+把一个小 hypervisor 与 Linux 分离，让 Linux 降级为一个普通 guest。
+</Verdict>
+
+<Verdict winner="linux" label="性能与灵活性论点">
+KVM 复用 Linux 的一切：vCPU 可被 cgroup 限流、被 EEVDF 公平调度、
+guest 内存可以 KSM 去重和 THP 加速、可以 overcommit、可以 swap。
+
+**这种深度集成是 Hyper-V 做不到的**——它必须自己重新实现调度和内存管理。
+</Verdict>
+
+## 机密计算
+
+| | Windows | Linux |
+|---|---|---|
+| AMD SEV / SEV-ES / SEV-SNP | Azure 支持（host 与 guest） | **主线完整支持**，`CONFIG_AMD_MEM_ENCRYPT` |
+| Intel TDX | Azure 支持 | 主线支持 |
+| ARM CCA | 开发中 | 开发中（Realm 管理） |
+| 本机 TEE | VBS enclave（基于 VTL1）、曾支持 SGX | SGX 驱动主线（`/dev/sgx_enclave`）、OP-TEE |
+
+<Verdict winner="linux">
+Linux 在机密计算的**主线支持**上更领先——云厂商直接把代码推上游。
+Windows 的支持主要通过 Azure 产品化，不等同于 OS 能力。
+</Verdict>
+
+## 容器：架构差异最戏剧性的后果
+
+### Linux 容器：拼装出来的
+
+<Mermaid
+  title="Linux「容器」不是一个内核特性，而是若干独立机制的组合"
+  code={`
+flowchart TB
+  C(("容器"))
+  C --- NS["<b>namespaces</b><br/>mnt · pid · net<br/>ipc · uts · user · cgroup · time<br/><i>隔离视图</i>"]
+  C --- CG["<b>cgroup v2</b><br/>cpu · memory · io · pids<br/><i>限制资源 + PSI</i>"]
+  C --- OV["<b>overlayfs</b><br/>lowerdir 只读层<br/>+ upperdir 写层<br/><i>分层镜像</i>"]
+  C --- SEC["<b>capabilities</b><br/>+ <b>seccomp-BPF</b><br/>+ <b>LSM</b><br/><i>削减权限</i>"]
+  C --- NET["<b>veth + bridge</b><br/>+ netns<br/><i>网络</i>"]
+  classDef c fill:#fffbeb,stroke:#b45309,stroke-width:3px
+  classDef m fill:#fef3c7,stroke:#d97706
+  class C c
+  class NS,CG,OV,SEC,NET m
+`}
+/>
+
+```bash title="一个「容器」的本质：几个 syscall"
+unshare --mount --uts --ipc --net --pid --fork --user --map-root-user bash
+# 现在这个 bash 有自己的：挂载树、主机名、IPC、网络栈、PID 空间、UID 映射
+mount -t proc proc /proc
+hostname container
+ps aux                    # 只看到自己
+```
+
+关键性质：
+
+- **共享内核**。容器进程就是宿主上的普通进程（`ps` 在宿主上能看到），只是视图受限。
+- **极轻**：启动 = `clone` + `setns` + `exec`，**毫秒级**。镜像 = 一堆文件层。
+- **隔离性有限**：内核漏洞 = 逃逸。这是 gVisor、Kata、Firecracker 存在的理由。
+
+### Windows 容器：必须复制一份操作系统
+
+<Mermaid
+  title="Windows 的功能大量住在用户态服务里，容器必须在里面也起一份"
+  code={`
+flowchart TB
+  subgraph LXH["Linux 宿主"]
+    LK["Linux 内核<br/><i>功能几乎全在这里</i>"]
+    subgraph LC1["容器 A （~5 MB）"]
+      LA["/bin/myapp<br/><i>可以只有一个静态二进制</i>"]
+    end
+    subgraph LC2["容器 B"]
+      LB["/bin/nginx"]
+    end
+    LC1 --> LK
+    LC2 --> LK
+  end
+  subgraph WH["Windows 宿主"]
+    WK["ntoskrnl<br/><i>功能只有一部分在这里</i>"]
+    subgraph WC1["Server Silo A （~100 MB–1.5 GB）"]
+      WA["<b>必须复制的系统服务：</b><br/>smss.exe · csrss.exe<br/>wininit.exe · services.exe<br/>lsass.exe · svchost.exe<br/>─────────<br/>myapp.exe"]
+    end
+    WC1 --> WK
+  end
+  classDef lin fill:#fffbeb,stroke:#d97706
+  classDef win fill:#fee2e2,stroke:#dc2626,stroke-width:2px
+  class LC1,LC2,LA,LB lin
+  class WC1,WA win
+`}
+/>
+
+| 模式 | 说明 |
+|---|---|
+| **进程隔离（Server Container）** | 共享内核，用 **Server Silo** 隔离对象管理器命名空间、注册表、网络栈、会话。**但容器内必须跑一份系统服务** |
+| **Hyper-V 隔离** | 每容器一个轻量 VM（Utility VM），内核独立。安全性强，开销大。跑不同 Windows 版本时**必须**用这个模式 |
+
+### 对比
+
+| 维度 | Linux 容器 | Windows 容器 |
+|---|---|---|
+| 镜像大小 | **5 MB**（alpine）到数百 MB | **~100 MB**（nanoserver）到 **~1.5 GB**（servercore） |
+| 启动时间 | **毫秒级** | 秒级（要起 smss / csrss / services…） |
+| 单机密度 | 数千 | 数十到数百 |
+| 版本兼容 | 内核向后兼容好，老镜像跑新内核通常没问题 | **严格**：容器 OS 版本必须与宿主匹配，否则强制 Hyper-V 隔离 |
+| 生态 | Docker / containerd / CRI-O / Podman / **Kubernetes 事实标准** | 支持存在，但是「补充」而非主体 |
+
+<Verdict winner="linux" label="这是解释「为什么云原生是 Linux 的天下」最有力的技术论据">
+把功能放在用户态服务器（**微内核式设计**）在 1993 年是优点——可靠性、隔离、可重启。
+
+但在容器时代，它意味着**每个隔离单元都要复制一份系统服务**。
+Linux 的宏内核设计——所有功能在共享的内核里，用户态只是应用——
+**恰好完美契合容器模型**：一个容器可以只有一个静态二进制。
+
+这不是微软做错了什么，而是 1993 年的正确选择在 2016 年变成了负债。
+架构决策的复利，正负都会累积。
+</Verdict>
+
+## WSL：微软的务实转向
+
+| | WSL 1 (2016) | WSL 2 (2019–) |
+|---|---|---|
+| 架构 | **Pico Process** + `lxcore.sys` 在 NT 内核中实现 Linux syscall | Hyper-V 轻量 VM 中跑**真正的 Linux 内核** |
+| syscall 兼容 | 部分（~200/400），缺 `ptrace` 完整支持、部分 netlink、cgroup、`io_uring` | **100%**（就是 Linux） |
+| 文件性能 | `/mnt/c` 快；Linux 文件慢（走 NTFS + VolFs 翻译） | Linux 文件（ext4 in VHDX）**快 10–20×**；`/mnt/c` 走 9p/virtiofs **慢** |
+| 内存 | 与 Windows 共享，无额外开销 | VM 有独立内存（`autoMemoryReclaim` 可动态回收） |
+| Docker | ❌ 跑不了（缺 cgroup / overlayfs） | ✅ **Docker Desktop 的默认后端** |
+| GPU / systemd | ❌ | ✅（`/dev/dxg` 半虚拟化、systemd、WSLg 图形） |
+
+<Aside type="tip" title="见 08 篇的完整分析">
+WSL1 → WSL2 的转向是本文档最有启发性的案例，
+详见[第 08 篇：子系统与「人格」](/NTlinux/syscall-abi/#子系统与人格)。
+
+一句话：**微软有能力在 NT 上重实现 Linux syscall（WSL1 做到了），
+但 Linux ABI 的完整表面积——不只是 syscall，还有 `/proc`、文件语义、
+性能特征、cgroup、eBPF——大到直接运行真内核更划算。**
+</Aside>
+
+## GPU 与设备直通
+
+| | Windows | Linux |
+|---|---|---|
+| GPU 虚拟化 | **GPU-PV**（半虚拟化，WSL2/沙箱用）、DDA（整卡直通）、GPU 分区（Win11/Server 2025） | **VFIO 直通**（成熟）、SR-IOV、**virtio-gpu / venus / native context** |
+| 设备直通 | DDA（Server 限定） | **VFIO**（`vfio-pci`），社区玩法极多（单显卡直通、Looking Glass） |
+| 嵌套虚拟化 | 支持 | 支持，成熟 |
+| DMA 保护 | **Kernel DMA Protection**（Thunderbolt 时代默认对外部端口启用 IOMMU） | `iommu.strict` / `iommu=pt` 策略 + `dma-buf` |
+
+```bash title="VFIO：把一块 GPU 完整交给 guest"
+# 解绑原驱动，绑到 vfio-pci
+echo "0000:01:00.0" > /sys/bus/pci/devices/0000:01:00.0/driver/unbind
+echo "10de 2484"    > /sys/bus/pci/drivers/vfio-pci/new_id
+
+qemu-system-x86_64 -enable-kvm -m 16G \
+  -device vfio-pci,host=01:00.0,x-vga=on ...
+```
+
+<Aside type="tip" title="下一篇">
+[10 · 可观测性与调试](/NTlinux/observability/) —— ETW 的结构化易用
+vs eBPF 的能力上限，以及一个真实排障场景的两条路径。
+</Aside>

@@ -1,0 +1,370 @@
+---
+title: 05 · 文件系统
+description: IFS vs VFS、minifilter 过滤模型、NTFS/ReFS/ext4/XFS/Btrfs、路径语义、崩溃一致性
+sidebar:
+  order: 5
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## 抽象层：IFS vs VFS
+
+<Compare>
+<Fragment slot="nt">
+
+**IFS —— 更薄的抽象，其实是个工具箱。**
+
+Windows **没有对等的 VFS 层**。I/O 管理器把 IRP 直接交给文件系统驱动，
+驱动自己负责：
+
+- **路径解析**：收到相对于其卷的完整剩余路径，自己遍历
+- **缓存**：自己调 `CcInitializeCacheMap`，与 Cache Manager 交互
+- **内存映射**：自己实现 `AcquireForLazyWrite` 等回调
+- **锁**：自己维护，`FsRtl` 只提供辅助
+
+`FsRtl` 提供 oplock 管理、名字解析辅助、通知、字节锁，
+但**不接管控制流**。
+
+</Fragment>
+<Fragment slot="linux">
+
+**VFS —— 强抽象层，接管一切。**
+
+| 对象 | 含义 |
+|---|---|
+| `super_block` | 一个已挂载的文件系统实例 |
+| `inode` | 文件元数据（与名字无关） |
+| `dentry` | name → inode 绑定，构成**全局 dcache** |
+| `file` | 打开的文件实例（偏移、模式、凭据） |
+| `address_space` | 该 inode 的页缓存 + 回写策略 |
+| `vfsmount` | 挂载点，构成挂载命名空间树 |
+
+**路径解析由 VFS 统一完成**，文件系统只需在 dcache miss 时实现 `lookup()`。
+
+**RCU-walk** 模式下路径解析**完全无锁**（`d_seq` 序列锁校验）——
+这是 Linux 元数据性能的关键。
+
+</Fragment>
+</Compare>
+
+<Mermaid
+  title="VFS 的对象关系：文件系统只需填 ops 表，缓存/锁/路径/权限由 VFS 处理"
+  code={`
+flowchart LR
+  FD["fd 表<br/>files_struct"] --> F["<b>struct file</b><br/>f_pos · f_flags<br/>f_op →"]
+  F --> D["<b>struct dentry</b><br/>d_name · d_parent<br/>（全局 dcache）"]
+  D --> I["<b>struct inode</b><br/>i_mode · i_size<br/>i_op → · i_fop →"]
+  I --> AS["<b>address_space</b><br/>XArray 页索引<br/>a_ops →"]
+  I --> SB["<b>super_block</b><br/>s_op →"]
+  SB --> FS["ext4 / xfs / btrfs<br/><i>只需实现回调</i>"]
+  AS --> PC[("page cache")]
+  classDef vfs fill:#fffbeb,stroke:#d97706,stroke-width:2px
+  classDef impl fill:#fef3c7,stroke:#b45309
+  class F,D,I,AS,SB vfs
+  class FS impl
+`}
+/>
+
+```c title="写一个 Linux 文件系统：填几张 ops 表就行"
+static const struct super_operations myfs_sops = {
+    .alloc_inode   = myfs_alloc_inode,
+    .free_inode    = myfs_free_inode,
+    .statfs        = simple_statfs,
+};
+static const struct inode_operations myfs_dir_iops = {
+    .lookup        = myfs_lookup,     // ← dcache miss 时才被调用
+    .create        = myfs_create,
+    .unlink        = myfs_unlink,
+};
+static const struct file_operations myfs_file_fops = {
+    .read_iter     = generic_file_read_iter,   // ← VFS 提供通用实现
+    .write_iter    = generic_file_write_iter,
+    .mmap          = generic_file_mmap,
+    .fsync         = generic_file_fsync,
+};
+```
+
+<Verdict winner="tie">
+写一个 **Linux 文件系统只需实现十几个回调**——VFS 处理缓存、锁、路径、权限、mmap。<br />
+写一个 **Windows 文件系统驱动难得多**——要正确处理 Mm/Cc 重入、IRQL、oplock、Fast I/O 路径。
+
+但这份「难」买来的是下一节的自由。
+</Verdict>
+
+## 过滤：Windows 的强项
+
+Windows 有 **Filter Manager (`fltmgr.sys`) + minifilter** 模型：
+第三方在 **altitude**（高度值，由微软集中分配以避免冲突）注册，可拦截任意 `IRP_MJ_*`。
+
+<Mermaid
+  title="minifilter 按 altitude 排序挂在文件系统之上——杀毒、加密、虚拟化全靠它"
+  code={`
+flowchart TB
+  IO["I/O 管理器"] --> FM["<b>Filter Manager</b><br/>fltmgr.sys<br/><i>排序 · 上下文 · 取消</i>"]
+  FM --> A1["altitude 320000<br/><b>杀毒 / 反恶意软件</b>"]
+  A1 --> A2["altitude 260000<br/><b>复制 / 备份 (VSS)</b>"]
+  A2 --> A3["altitude 180000<br/><b>HSM / 分层存储</b>"]
+  A3 --> A4["altitude 140000<br/><b>加密</b>"]
+  A4 --> A5["altitude 130000<br/><b>压缩</b>"]
+  A5 --> A6["altitude 40000<br/><b>虚拟化 (OneDrive 按需文件)</b>"]
+  A6 --> FS["ntfs.sys"]
+  FS --> DISK[("卷")]
+  classDef fm fill:#4f46e5,stroke:#3730a3,color:#fff
+  classDef flt fill:#eef2ff,stroke:#6366f1
+  class FM fm
+  class A1,A2,A3,A4,A5,A6 flt
+`}
+/>
+
+```c title="minifilter：只实现关心的操作，其余全由 Filter Manager 处理"
+const FLT_OPERATION_REGISTRATION Callbacks[] = {
+    { IRP_MJ_CREATE, 0, PreCreate, PostCreate },
+    { IRP_MJ_WRITE,  0, PreWrite,  NULL       },
+    { IRP_MJ_OPERATION_END }
+};
+
+FLT_PREOP_CALLBACK_STATUS
+PreCreate(PFLT_CALLBACK_DATA data, PCFLT_RELATED_OBJECTS obj, PVOID *ctx)
+{
+    if (IsBlocked(&data->Iopb->TargetFileObject->FileName)) {
+        data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        return FLT_PREOP_COMPLETE;          // 直接拦截，不下发
+    }
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+```
+
+**Linux 的对应物是分裂的**：
+
+| 需求 | Linux 方案 |
+|---|---|
+| 联合挂载 / 分层 | `overlayfs` |
+| 通知 + 阻塞式访问控制 | `fanotify`（`FAN_OPEN_PERM`） |
+| 安全决策 | LSM 钩子 / **eBPF LSM** |
+| 用户态文件系统 | **FUSE** |
+| 块级拦截 | Device Mapper（`dm-crypt`、`dm-verity`、`dm-snapshot`） |
+
+<Verdict winner="nt">
+NT 的**分层架构带来了世界一流的第三方可扩展性**——杀毒、加密、备份、快照、
+HSM、OneDrive 按需文件、Docker 镜像层，全部基于同一个 minifilter 机制。
+
+Linux 的**统一抽象带来了简洁和性能**，但可扩展性是逐个补的：
+没有一个通用的「文件系统过滤层」，因为 VFS 本身承担了太多，插层意味着改 VFS。
+</Verdict>
+
+## 主流文件系统对比
+
+| | NTFS | ReFS | ext4 | XFS | Btrfs |
+|---|---|---|---|---|---|
+| 出现 | 1993 | 2012 | 2008 | 1994/2001 | 2009 |
+| 结构 | B+ 树 MFT | B+ 树 (Minstore) | extent + htree | B+ 树全程 | B 树 (CoW) |
+| 日志 | 元数据日志 | **CoW，无日志** | 日志（`data=ordered`） | 元数据日志 (delaylog) | **CoW，无日志** |
+| 校验和 | ❌ **无** | 元数据 + 可选数据 | 仅元数据 (4.x+) | 元数据 + 可选数据 (v5) | **元数据 + 数据** |
+| 快照 | 靠 VSS（块级差分） | 块克隆 | 靠 LVM/dm | `reflink` 克隆 | **原生子卷快照** |
+| 压缩 | LZNT1 / XPRESS / LZX | ❌ | ❌ | ❌ | **zlib / lzo / zstd** |
+| 加密 | **EFS**（与 ACL 集成） | 靠 BitLocker | **fscrypt** | fscrypt | 部分 |
+| 去重 | 数据去重（Server） | ✅ | ❌ | ❌ | 离线工具 |
+| RAID / 多设备 | 靠 Storage Spaces | 与 S2D 深度集成 | 靠 md/LVM | 靠 md/LVM | **内置** |
+| 最大文件 | 8 PB | 35 PB | 16 TB | 8 EB | 16 EB |
+| 硬链接 | ✅ | ❌ **不支持** | ✅ | ✅ | ✅ |
+| 备用数据流 | **ADS** | 部分 | ❌ | ❌ | ❌ |
+
+<Aside type="note" title="几点补充">
+- **NTFS 极其长寿**（1993 至今仍是默认），特性丰富（ADS、重解析点、USN 日志、
+  稀疏、压缩、配额、EFS、卷影），但**缺少校验和**是现代视角下的硬伤。
+- **ReFS** 是微软对 ZFS/Btrfs 的回应，主打完整性与规模，但功能子集较小
+  （无 EFS、无硬链接），主要用于 Storage Spaces Direct 与 Hyper-V 存储。
+- **XFS** 是高并发 / 大文件首选（Red Hat 默认），分配组设计使其在多核大 I/O 下最佳。
+- **Btrfs** 的 RAID5/6 至今不推荐生产使用。
+- **bcachefs** 6.7 合入主线，2025 年因维护者冲突被标记为 externally maintained。
+</Aside>
+
+## 路径与命名语义
+
+移植软件时最痛的差异集中在这里。
+
+| 维度 | Windows | Linux |
+|---|---|---|
+| 分隔符 | `\`（内核也接受 `/`） | `/` |
+| 根 | 每卷一个盘符；`C:` 实为符号链接 `\??\C:` → `\Device\HarddiskVolume3` | **单一根 `/`**，其余挂载进树 |
+| 大小写 | **不敏感但保留**（Win10 起可 per-directory 开启敏感） | **敏感** |
+| 长度限制 | `MAX_PATH` = 260（**Win32 层限制，非 NTFS**）；`\\?\` 前缀绕过 | `PATH_MAX` = 4096，`NAME_MAX` = 255 |
+| 保留名 | `CON` `PRN` `AUX` `NUL` `COM1-9` `LPT1-9`——**任意目录下都保留** | 无（除 `.` `..`） |
+| 非法字符 | `< > : " / \| ? *`，尾部空格/句点 | 仅 `/` 和 `\0` |
+| 编码 | **UTF-16**（`UNICODE_STRING`）；允许非法代理对 | **字节串**，内核不解释编码 |
+
+```bash title="Linux：大小写敏感 + 几乎任意字节"
+$ touch README readme ReadMe        # 三个不同的文件
+$ touch 'a*b?c|d'                   # 完全合法
+$ touch "$(printf 'weird\xff\xfe')" # 非 UTF-8 也行
+```
+
+```powershell
+# Windows：这些全都失败
+PS> New-Item "CON"          # 保留名，即使在 C:\deep\path\ 下
+PS> New-Item "a*b"          # 非法字符
+PS> New-Item "trailing. "   # 尾部句点/空格被静默剥离
+```
+
+### 最深的行为差异：打开的文件能否删除
+
+<Compare>
+<Fragment slot="nt">
+
+**默认不能。**
+
+```c
+// 不带 FILE_SHARE_DELETE 打开 → 别人删不掉
+HANDLE h = CreateFileW(L"app.exe", GENERIC_READ,
+                       FILE_SHARE_READ,      // ← 没有 SHARE_DELETE
+                       NULL, OPEN_EXISTING, 0, NULL);
+
+// 另一个进程：
+DeleteFileW(L"app.exe");
+// → ERROR_SHARING_VIOLATION (32)
+```
+
+即使允许删除，删除也是**标记待删**，最后一个句柄关闭时才生效。
+
+**直接后果：软件升级通常需要重启。**
+
+```c
+// 只能推迟到重启时替换
+MoveFileExW(L"new.dll", L"old.dll",
+            MOVEFILE_REPLACE_EXISTING |
+            MOVEFILE_DELAY_UNTIL_REBOOT);
+// → 写入注册表 PendingFileRenameOperations
+```
+
+Win10 起有 POSIX 删除语义（`FILE_DISPOSITION_POSIX_SEMANTICS`），但生态未普遍采用。
+
+</Fragment>
+<Fragment slot="linux">
+
+**能，而且是核心习惯。**
+
+```bash
+# unlink 只删目录项；inode 在最后一个 fd 关闭时才释放
+$ ./server &
+$ rm ./server          # ← 成功！进程继续用旧 inode 跑
+$ cp new_server ./server
+$ kill -HUP %1         # 重启即用新版本，全程不需重启系统
+
+# 经典技巧：创建一个无名的临时文件
+$ python3 -c "
+import os
+fd = os.open('/tmp', os.O_TMPFILE | os.O_RDWR, 0o600)
+os.write(fd, b'no one can see this file')
+"
+```
+
+```c
+// 甚至可以替换正在运行的二进制
+rename("nginx.new", "nginx");   // 原子替换
+kill(pid, SIGUSR2);             // 老进程平滑退出，新进程接管
+```
+
+</Fragment>
+</Compare>
+
+<Verdict winner="linux" label="这是「Windows 需要重启」刻板印象的技术根源之一">
+另一半是热补丁能力：Linux 有成熟且免费的 **livepatch / kpatch / kGraft**；
+Windows 的 **Hotpatching** 到 Server 2022 / Azure / Win11 Enterprise 订阅才可用。
+
+公平地说，NT 的强制共享模式**也提供了 Linux 没有的保证**：
+你能在打开文件时声明「不允许别人改名/删除它」，从而避免 TOCTOU 类问题。
+Linux 的 `flock`/`fcntl` 都是**建议锁**，强制锁已在 5.15 移除。
+</Verdict>
+
+## 元数据与扩展属性
+
+| | NTFS | Linux |
+|---|---|---|
+| 扩展属性 | **ADS**：`file:stream:$DATA`，**可存任意大小数据** | **xattr**：`user.*` / `security.*` / `trusted.*`，受 inode/块大小限制 |
+| 时间戳 | 创建、修改、访问、MFT 修改（4 个，100 ns） | atime / mtime / ctime；**btime 通过 `statx`**（4.11+） |
+| 变更通知 | `ReadDirectoryChangesW`、**USN Journal**（持久化、可回放） | `inotify`（无持久化、会溢出）、`fanotify`（全挂载点 + 阻塞式） |
+| 通用扩展点 | **Reparse Point**（tag 机制） | 无统一机制 |
+
+```powershell title="ADS：你每天都在用，只是没注意"
+# 从网上下载的文件带一个「区域标识」流
+PS> Get-Content .\installer.exe -Stream Zone.Identifier
+[ZoneTransfer]
+ZoneId=3        # 3 = Internet → 触发 SmartScreen 警告
+
+PS> Get-Item .\installer.exe -Stream *
+```
+
+```bash title="Linux xattr：能力弱得多"
+$ setfattr -n user.comment -v "hello" file.txt
+$ getfattr -d file.txt
+# user.comment="hello"
+# 受 inode 空间限制，ext4 上通常几 KB 就满
+```
+
+<Verdict winner="nt" label="USN Journal 与 Reparse Point 是 NTFS 的杀手级特性">
+**USN Journal** 是持久化、可回放的文件变更日志——Everything（秒级全盘搜索）
+之类的工具靠它。Linux 至今没有等价物（`fanotify` 的 `FAN_REPORT_FID` 接近但不持久化）。
+
+**Reparse Point** 是一个通用扩展点：任何驱动注册一个 tag，
+文件系统遇到它就把 IRP 弹回给对应驱动处理。OneDrive 的按需文件、
+Docker for Windows 的镜像层、WSL 的 Linux 符号链接互操作，全靠这一个机制。
+</Verdict>
+
+## 挂载与命名空间
+
+| | Windows | Linux |
+|---|---|---|
+| 挂载方式 | 盘符（对象管理器符号链接）或 NTFS 目录重解析点 | `mount` 到**任意目录**，构成挂载树 |
+| Bind mount | 无直接等价（junction 近似） | **`mount --bind`** —— 容器的基础 |
+| 挂载选项 | 有限 | 丰富：`ro,noexec,nosuid,nodev,relatime,…` |
+| 挂载命名空间 | Server Silo 内可有独立视图 | **`CLONE_NEWNS`**，每进程独立挂载树；`MS_PRIVATE/SHARED/SLAVE` 传播控制 |
+| 用户态文件系统 | ProjFS、Dokan / WinFsp（第三方） | **FUSE**（主线成熟）+ virtiofs + **fuse-over-io_uring**（6.14） |
+| 网络文件系统 | **SMB**（一等公民，SMB Direct/RDMA、多通道） | NFS v3/v4.x/pNFS、CIFS 客户端、Ceph、9p、virtiofs |
+
+```bash title="挂载命名空间：容器技术的基石"
+# 在新的挂载命名空间里，看到的文件系统树与宿主完全不同
+unshare --mount --pid --fork --mount-proc bash
+mount --bind /data/rootfs /mnt
+pivot_root /mnt /mnt/old_root
+# 宿主完全看不到这些挂载操作
+```
+
+## 一致性与崩溃语义
+
+| | Windows | Linux |
+|---|---|---|
+| 元数据一致性 | NTFS 日志保证元数据，**数据不保证** | ext4 `data=ordered` 保证数据先于元数据落盘 |
+| 强制落盘 | `FlushFileBuffers`；`FILE_FLAG_WRITE_THROUGH` / `NO_BUFFERING` | `fsync` / `fdatasync` / `sync_file_range`；`O_DIRECT` / `O_SYNC` |
+| 原子替换 | `MoveFileEx(REPLACE_EXISTING)`；`ReplaceFile` 保留 ACL | `rename()`；**`renameat2(RENAME_EXCHANGE)` 原子交换** |
+| 崩溃修复 | `chkdsk`（离线）；Self-healing NTFS（在线） | `fsck.ext4` / `xfs_repair`；Btrfs/ZFS 靠校验和 scrub 自愈 |
+
+```c title="安全写文件的标准姿势（两边都适用的道理）"
+// 1. 写临时文件
+int fd = open("data.tmp", O_WRONLY|O_CREAT|O_TRUNC, 0644);
+write(fd, buf, len);
+// 2. 【关键】先 fsync 数据，再 rename
+fsync(fd);
+close(fd);
+rename("data.tmp", "data.json");
+// 3. 【常被遗漏】还要 fsync 父目录，确保目录项落盘
+int dfd = open(".", O_RDONLY|O_DIRECTORY);
+fsync(dfd);
+close(dfd);
+```
+
+<Aside type="caution" title="ext3 → ext4 的著名争议（2009）">
+ext4 引入 **delayed allocation** 后，「先 `rename` 不 `fsync`」的常见惯例
+在崩溃后会留下 **0 长度文件**——而这个惯例在 ext3 上恰好是安全的。
+
+大量应用因此丢数据。争论的焦点是：**应用没按 POSIX 正确调用 `fsync`，
+还是内核不该破坏事实上的行为契约？**
+最终内核加了启发式回退——又一次「不破坏用户态」的胜利。
+</Aside>
+
+<Aside type="tip" title="下一篇">
+[06 · 同步与并发](/NTlinux/concurrency/) —— IRQL 的一个数轴 vs Linux 的几个正交开关，
+以及 Linux 的独门武器 RCU。
+</Aside>

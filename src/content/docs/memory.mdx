@@ -1,0 +1,423 @@
+---
+title: 03 · 内存管理
+description: 地址空间布局、工作集 vs 全局 LRU、严格提交 vs overcommit、页缓存、NUMA
+sidebar:
+  order: 3
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import AddrMap from '../../components/AddrMap.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+内存管理是差异最深的子系统之一，因为它体现了截然不同的**回收哲学**：
+NT 以**进程为单位**管理（工作集），Linux 以**全局页链表**管理（LRU）。
+
+## 虚拟地址空间布局
+
+<div class="cmp-grid">
+<AddrMap
+  side="nt"
+  title="x86-64 Windows"
+  rows={[
+    { addr: '0xFFFFFFFF_FFFFFFFF', label: '内核空间', note: '128 TB', tone: 'kernel', span: 1 },
+    { addr: '', label: '系统 PTE 区 · 分页池 · 非分页池', note: '系统缓存 · PFN 数据库 · hyperspace', tone: 'kernel', span: 2 },
+    { addr: '0xFFFF8000_00000000', label: '内核起点', tone: 'kernel' },
+    { addr: '', label: '不可用（规范地址空洞）', tone: 'hole' },
+    { addr: '0x00007FFF_FFFFFFFF', label: '用户空间上界', tone: 'user' },
+    { addr: '', label: '用户空间', note: '128 TB · 镜像 / 堆 / 栈 / 映射', tone: 'user', span: 3 },
+    { addr: '0x00000000_00000000', label: '空指针保护区', tone: 'gap' },
+  ]}
+/>
+<AddrMap
+  side="linux"
+  title="x86-64 Linux（4 级页表）"
+  rows={[
+    { addr: '0xFFFFFFFF_FF600000', label: 'vsyscall（遗留）', tone: 'kernel' },
+    { addr: '0xFFFFFFFF_80000000', label: '内核镜像 text/data', tone: 'kernel' },
+    { addr: '0xFFFFEA00_00000000', label: 'vmemmap', note: 'struct page / folio 数组', tone: 'kernel' },
+    { addr: '0xFFFFC900_00000000', label: 'vmalloc / ioremap', tone: 'kernel' },
+    { addr: '0xFFFF8880_00000000', label: 'direct map', note: '★ 全部物理内存线性映射', tone: 'kernel', span: 2 },
+    { addr: '', label: '不可用（规范地址空洞）', tone: 'hole' },
+    { addr: '0x00007FFF_FFFFFFFF', label: '用户空间上界', tone: 'user' },
+    { addr: '', label: '用户空间', note: '128 TB', tone: 'user', span: 3 },
+    { addr: '0x00000000_00000000', label: 'mmap_min_addr 保护', tone: 'gap' },
+  ]}
+/>
+</div>
+
+### 关键差异：direct map
+
+Linux 把**全部物理内存**永久线性映射到内核地址空间：
+
+```c
+// Linux：物理↔虚拟转换只是加减一个常量
+#define __va(x)  ((void *)((unsigned long)(x) + PAGE_OFFSET))
+#define __pa(x)  ((unsigned long)(x) - PAGE_OFFSET)
+
+// 访问任意物理页：零成本
+void *p = page_address(some_page);   // 直接就是可用指针
+memcpy(p, src, PAGE_SIZE);
+```
+
+```c
+// Windows：没有完整直接映射，需要临时建立 PTE
+PVOID p = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached,
+                                       NULL, FALSE, NormalPagePriority);
+RtlCopyMemory(p, src, PAGE_SIZE);
+MmUnmapLockedPages(p, mdl);          // 用完必须解除
+```
+
+<Verdict winner="tie">
+Linux 方案更快更简单，但 32 位时代造成了 **highmem 灾难**——超过 896 MB 的内存
+无法直接映射，需要 `kmap` 临时窗口。这是 32 位 Linux 最大的历史包袱（现已随 32 位式微而消失）。
+
+Windows 方案每次映射有开销，但**无 highmem 问题**——32 位 Windows 用 PAE + 窗口映射
+较优雅地支持了 >4 GB。
+</Verdict>
+
+<Aside type="note" title="5 级页表下的用户空间上界">
+两者都支持 LA57（5 级页表）。但 **Linux 默认仍把用户空间限制在 47 位以内**，
+除非应用用 `mmap` 显式传高地址 hint——为了兼容那些把高位当 tag 用的用户程序。
+这是「不破坏用户态」原则的典型体现。
+</Aside>
+
+## 内核内存分配器
+
+<Compare>
+<Fragment slot="nt">
+
+**两种池，按可分页性划分：**
+
+| 分配器 | 特性 |
+|---|---|
+| **NonPagedPool** | 永驻物理内存，**任意 IRQL 可访问**。DPC/ISR 中只能用它。稀缺 |
+| **PagedPool** | 可被换出，**只能在 IRQL &lt; DISPATCH_LEVEL 访问** |
+| Lookaside list | 固定大小对象的每 CPU 缓存（≈ slab） |
+
+```c
+// 每次分配带 4 字符 tag —— 泄漏定位的利器
+PVOID p = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                          size, 'GoBl');
+if (!p) return STATUS_INSUFFICIENT_RESOURCES;
+/* ... */
+ExFreePoolWithTag(p, 'GoBl');
+```
+
+```
+kd> !poolused 2
+ Tag   Allocs   Bytes
+ GoBl   14320   9158400   ← 一眼看出谁在泄漏
+ Ntfx    2201    563456
+```
+
+</Fragment>
+<Fragment slot="linux">
+
+**分层，但内核内存原则上不可换出：**
+
+| 分配器 | 层次 |
+|---|---|
+| **Buddy** (`alloc_pages`) | 页级，按 2^order；per-CPU pageset 加速单页 |
+| **SLUB** | 对象级（SLAB 已在 6.8 删除，SLOB 更早） |
+| `kmalloc` | 建在 SLUB 上的 2^n 通用 cache |
+| `vmalloc` | 虚拟连续、物理不连续，慢 |
+
+```c
+// 通用分配
+void *p = kmalloc(size, GFP_KERNEL);   // 可睡眠
+void *q = kmalloc(size, GFP_ATOMIC);   // 中断上下文，不可睡眠
+kfree(p);
+
+// 专用 cache（等价于 lookaside list）
+static struct kmem_cache *my_cache;
+my_cache = kmem_cache_create("my_obj", sizeof(struct my_obj),
+                             0, SLAB_HWCACHE_ALIGN, NULL);
+struct my_obj *o = kmem_cache_alloc(my_cache, GFP_KERNEL);
+kmem_cache_free(my_cache, o);
+```
+
+无 pool tag。泄漏靠 `kmemleak`（有开销）或 `/proc/slabinfo` 按 cache 名推断。
+
+</Fragment>
+</Compare>
+
+<Aside type="danger" title="NT 驱动最常见的 bug">
+在 IRQL ≥ `DISPATCH_LEVEL` 时触碰分页内存 = 蓝屏 **`IRQL_NOT_LESS_OR_EQUAL` (0xA)**。
+因为此时缺页处理器无法运行（它需要调度器，而调度器在此 IRQL 被关闭）。
+
+Linux 没有这个陷阱——**内核内存本就不可分页**，任何内核代码访问内核数据都不会缺页。
+代价是内存压力更硬，只能靠 **shrinker** 主动回收（dentry cache、inode cache、驱动注册的 shrinker）。
+</Aside>
+
+## 页回收：工作集 vs 全局 LRU
+
+这是两者最本质的模型差异。
+
+### Windows：Working Set 模型（源自 VMS）
+
+<Mermaid
+  title="NT 的物理页状态机：页在链表间迁移，standby 页可被「软缺页」秒级取回"
+  code={`
+stateDiagram-v2
+  direction LR
+  [*] --> Zeroed: 零页线程清零
+  Zeroed --> WS: 分配给进程
+  Free --> Zeroed: 零页线程
+  WS: <b>进程工作集</b><br/>有 PTE 映射
+  WS --> Standby: 工作集修剪<br/>(未修改页)
+  WS --> Modified: 工作集修剪<br/>(脏页)
+  Standby: <b>Standby List</b><br/>内容仍有效<br/>(8 个优先级子链表)
+  Modified: <b>Modified List</b><br/>需写回
+  Standby --> WS: <b>软缺页</b><br/>Transition fault<br/><i>不读磁盘！</i>
+  Modified --> Standby: Modified Page Writer<br/>写回页文件/文件
+  Standby --> Free: 需要内存时回收
+  Free: <b>Free List</b>
+  Free --> [*]
+`}
+/>
+
+- 每个进程有一个 **working set**，有 **min / max 配额**。
+- **Working Set Manager** 周期性做 **trimming**（修剪）：用 PTE 的 Accessed 位做时钟老化。
+- 被移出的页**不立即释放**，进入全局 PFN 数据库的链表。
+- Standby list 还按优先级分 **8 个子链表**（Vista 起，配合 SuperFetch 做预取）。
+
+**特点：以进程为单位施压。** 单个进程狂读文件不会把别人的页全挤掉——它有工作集上限。
+
+### Linux：全局 LRU + memcg
+
+<Mermaid
+  title="Linux 的 LRU：per-node、per-memcg 的 active/inactive 双链表"
+  code={`
+flowchart TB
+  N["新页首次访问"] --> IA["inactive 链表<br/>(anon / file 各一条)"]
+  IA -->|再次被访问<br/>「二次机会」| AC["active 链表"]
+  AC -->|老化降级| IA
+  IA -->|从尾部扫描回收| REC{"页类型?"}
+  REC -->|干净文件页| DROP["直接丢弃<br/>(page cache)"]
+  REC -->|脏文件页| WB["writeback 回写"]
+  REC -->|匿名页| SW["换出到 swap<br/>受 swappiness 影响"]
+  KS["kswapd<br/><i>后台，水位线触发</i>"] -.-> REC
+  DR["direct reclaim<br/><i>前台，分配失败时同步回收</i>"] -.-> REC
+  DR -.->|回收不出来| OOM["<b>OOM Killer</b><br/>按 oom_score 杀进程"]
+  classDef bad fill:#fee2e2,stroke:#dc2626,stroke-width:2px
+  classDef warn fill:#fef3c7,stroke:#d97706
+  class OOM bad
+  class DR warn
+`}
+/>
+
+```bash
+# 观察回收行为
+cat /proc/vmstat | grep -E 'pgscan|pgsteal|pgrefill'
+sysctl vm.swappiness          # 0–200，回收匿名页 vs 文件页的倾向
+
+# MGLRU（6.1 合入）：用多「代」替代 active/inactive 二分
+cat /sys/kernel/mm/lru_gen/enabled
+echo y > /sys/kernel/mm/lru_gen/enabled
+
+# 容器级内存 QoS —— NT 无等价物
+echo 512M > /sys/fs/cgroup/mygroup/memory.high
+echo 1G   > /sys/fs/cgroup/mygroup/memory.max
+cat /sys/fs/cgroup/mygroup/memory.pressure   # PSI 压力指标
+```
+
+<Verdict winner="tie">
+**工作集模型**天然有公平性与抗抖动能力，但需要为每个进程维护配额与老化状态。<br />
+**全局 LRU** 更简单高效，但单个进程能污染全局缓存；Linux 靠 memcg 补回了隔离性，
+并用 **MGLRU**（6.1）显著降低了回收 CPU 开销——这是近年 Linux MM 最大的改进之一。
+</Verdict>
+
+## 提交语义：最哲学的一处分歧
+
+<Compare title="内存分配「成功」意味着什么？">
+<Fragment slot="nt">
+
+**严格提交。** `VirtualAlloc(MEM_COMMIT)` 必须有物理内存或页文件后备，
+超出 commit limit 就**失败**。
+
+```c
+SIZE_T huge = (SIZE_T)64 * 1024 * 1024 * 1024;   // 64 GB
+void *p = VirtualAlloc(NULL, huge, MEM_COMMIT, PAGE_READWRITE);
+if (!p) {
+    // 在这里就失败了 —— 应用可以优雅降级
+    DWORD e = GetLastError();   // ERROR_COMMIT_LIMIT / NOT_ENOUGH_MEMORY
+    return fallback_smaller();
+}
+```
+
+Commit limit = RAM + 页文件大小。
+
+**内存耗尽是一个可捕获的错误。**
+
+</Fragment>
+<Fragment slot="linux">
+
+**默认过量提交（overcommit）。** `mmap` 成功不代表有内存，真正写时才分配。
+
+```c
+size_t huge = 64UL << 30;                        // 64 GB
+void *p = mmap(NULL, huge, PROT_READ|PROT_WRITE,
+               MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+// ↑ 在 16 GB 的机器上，这行通常也会成功！
+
+memset(p, 1, huge);   // ← 真正的死亡在这里
+                      //   OOM Killer 挑一个进程杀掉，
+                      //   可能是你，也可能是别人
+```
+
+```bash
+sysctl vm.overcommit_memory   # 0=启发式 1=总是允许 2=严格
+sysctl vm.overcommit_ratio    # =2 时的比例
+```
+
+**内存耗尽是一次不可预测的进程死亡。**
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie">
+NT 选择「**宁可分配失败也不撒谎**」；Linux 选择「**乐观分配换取内存利用率和 fork 效率**」——
+`fork()` 复制大地址空间时若不 overcommit 会非常低效。
+
+Linux 生态在用户态弥补：`earlyoom` / `systemd-oomd` 用 PSI 指标提前干预，
+在内核 OOM Killer 随机开枪之前先有序地杀掉正确的目标。
+</Verdict>
+
+## 文件缓存
+
+<Compare>
+<Fragment slot="nt">
+
+**Cache Manager（Cc）统一于虚拟内存**——但多了一层。
+
+Cc 把文件的一段（256 KB 视图）映射进系统地址空间，
+读写文件 = 访问映射的虚拟地址 → 缺页 → Mm 回调文件系统驱动读取。
+
+<Mermaid code={`
+flowchart TB
+  A["ReadFile"] --> B["Ntfs.sys"]
+  B --> C["Cc: CcCopyRead<br/>访问映射视图"]
+  C --> D["Mm: 缺页"]
+  D --> E["回调 Ntfs 的<br/>paging I/O 路径"]
+  E --> F["磁盘"]
+  E -.形成递归.-> B
+  classDef warn fill:#fef3c7,stroke:#d97706,stroke-width:2px
+  class E warn
+`} />
+
+**Mm / Cc / FS 三角递归**是 Windows 文件系统驱动最难写的部分，
+需要 `FsRtl` 提供的重入保护。
+
+</Fragment>
+<Fragment slot="linux">
+
+**Page Cache 就是 VM 的一部分**——更扁平。
+
+每个 inode 有一个 `address_space`，用 **XArray** 按页索引缓存文件页。
+`read()` / `write()` 和 `mmap()` 走**同一份** page cache——统一页缓存（2.4 起完成）。
+
+```c
+struct address_space {
+    struct inode              *host;
+    struct xarray             i_pages;   // 页索引
+    const struct address_space_operations *a_ops;
+    unsigned long             nrpages;
+    /* ... */
+};
+
+// 文件系统只需实现这几个回调
+static const struct address_space_operations ext4_aops = {
+    .read_folio     = ext4_read_folio,
+    .writepages     = ext4_writepages,
+    .dirty_folio    = ext4_dirty_folio,
+    .invalidate_folio = ext4_invalidate_folio,
+    /* ... */
+};
+```
+
+**Folio**（5.16 起的大规模改造）：用 folio 替代 `struct page` 作为缓存单元，
+原生支持大页 / 多页块，显著降低大文件 I/O 的元数据开销。
+
+</Fragment>
+</Compare>
+
+## 内存映射与共享
+
+| 概念 | NT | Linux |
+|---|---|---|
+| 映射对象 | **Section object** —— 对象管理器里的一等对象，**可命名、带 ACL** | `mmap()` 直接作用于 fd；共享内存靠 `shm_open`(tmpfs) / `memfd_create` |
+| 匿名共享 | 页文件后备的 section | `MAP_SHARED\|MAP_ANONYMOUS` 或 memfd |
+| COW | `PAGE_WRITECOPY` | `MAP_PRIVATE` |
+| 大页 | `MEM_LARGE_PAGES`：需 `SeLockMemoryPrivilege`，只有 2 MB，不可分页，**必须预留连续物理内存，易失败** | **THP**（透明大页，自动）+ **hugetlbfs**（显式预留 2 MB / 1 GB）；6.x 起有 **mTHP**（64 KB 等中间尺寸） |
+| 两阶段分配 | **`MEM_RESERVE` → `MEM_COMMIT`**，语义明确 | `mmap(PROT_NONE)` + `mprotect`，或依赖 overcommit |
+| 内存去重 | 仅 Hyper-V 层面 | **KSM**（对 `madvise(MADV_MERGEABLE)` 区域做内容去重） |
+
+```c title="NT 的两阶段：预留巨大虚拟区间，按需提交小块"
+// 第一步：只占虚拟地址，不消耗任何物理内存或 commit 额度
+char *heap = VirtualAlloc(NULL, 1ULL << 30, MEM_RESERVE, PAGE_NOACCESS);
+
+// 第二步：真正要用时才提交
+VirtualAlloc(heap + off, 64 * 1024, MEM_COMMIT, PAGE_READWRITE);
+```
+
+<Verdict winner="linux" label="大页易用性：Linux 明显更好">
+THP 默认 `madvise` 或 `always`，**对应用透明**——不改代码就能受益。
+Windows 的 `MEM_LARGE_PAGES` 需要特权、需要显式请求、且在内存碎片化后**经常直接失败**。
+</Verdict>
+
+## 内存安全加固
+
+| 机制 | NT | Linux |
+|---|---|---|
+| KASLR | ✅ 内核镜像 + 池 + 页表随机化 | ✅ `CONFIG_RANDOMIZE_BASE` |
+| SMEP / SMAP | ✅ | ✅ `stac`/`clac` 包裹 `copy_*_user` |
+| Meltdown | KVA Shadow | KPTI |
+| 内核 CFI | kCFI + **HVCI（hypervisor 强制 W^X 与代码签名）** | kCFI（Clang，6.1 起 x86）、`STRICT_KERNEL_RWX` |
+| 影子栈 | Kernel Shadow Stack（CET，Win11） | 用户态 6.6+，内核态 6.13+ |
+| 堆加固 | Pool 元数据校验、guard page、**类型隔离池**（Win11） | SLUB freelist 指针混淆、`init_on_alloc/free`、`RANDOM_KMALLOC_CACHES`（6.6） |
+| 硬件标记 | — | **MTE / KASAN-HW**（arm64） |
+| 动态检测器 | Driver Verifier 特殊池 | **KASAN / KMSAN / KCSAN / KFENCE / UBSAN** |
+
+<Verdict winner="nt" label="运行时完整性：NT 有结构性优势">
+**HVCI（Hypervisor-protected Code Integrity）** 借助 Hyper-V 在 VTL1（更高信任级）
+强制内核代码页 W^X 与签名校验。**即使内核被 ring0 攻破，攻击者也无法注入可执行代码。**
+
+Linux 主线没有等价方案——因为 Linux 不预设自己运行在 hypervisor 之上。
+对应能力在 Android 的 pKVM、Samsung RKP 等厂商定制中存在，非主线标配。
+</Verdict>
+
+<Verdict winner="linux" label="缺陷检测：Linux 压倒性领先">
+KASAN、KCSAN、KMSAN、UBSAN、KFENCE、lockdep 是**主线标配、开源可审计、可组合**。
+KFENCE 甚至开销低到可以生产环境常开。
+
+Windows 的 Driver Verifier 能力接近但闭源、可配置性差、覆盖面窄。
+</Verdict>
+
+## NUMA 与分层内存
+
+| | NT | Linux |
+|---|---|---|
+| 抽象 | 节点表 + 每节点空闲页链表；`VirtualAllocExNuma` | `pglist_data`（每节点一套 zone / LRU / kswapd）；`mbind` / `set_mempolicy` |
+| 默认策略 | 首选本地节点，回退其他 | `MPOL_DEFAULT` 本地优先；可设 interleave / bind / preferred |
+| 自动迁移 | **无** | **NUMA Balancing**：缺页采样 + 自动页/任务迁移 |
+| 分层内存（CXL） | 有限支持（Win11 / Server 2025 有工作） | **memory tiering** 成熟：DRAM / CXL / PMEM 分层，demotion / promotion 路径 |
+
+```bash
+# Linux：观察与控制 NUMA
+numactl --hardware
+numactl --cpunodebind=0 --membind=0 ./myapp
+sysctl kernel.numa_balancing=1
+cat /proc/vmstat | grep numa_
+```
+
+<Verdict winner="linux">
+Linux 在 NUMA 与分层内存（CXL）上明显领先——因为云厂商与 HPC 的需求
+**直接推动主线开发**，代码由使用者自己写并上游。
+</Verdict>
+
+<Aside type="tip" title="下一篇">
+[04 · I/O 模型与驱动](/NTlinux/io-drivers/) —— 两者架构差异最大的领域：
+IRP 分层栈 vs 函数指针表。
+</Aside>

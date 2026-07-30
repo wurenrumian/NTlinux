@@ -1,0 +1,335 @@
+---
+title: 01 · 架构与设计哲学
+description: 起源基因、分层结构、"混合内核"辨析、对象管理器、配置存储
+sidebar:
+  order: 1
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Stack from '../../components/Stack.astro';
+import Verdict from '../../components/Verdict.astro';
+import Timeline from '../../components/Timeline.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## 起源决定基因
+
+<Compare title="两条完全不同的出生路径">
+<Fragment slot="nt">
+
+Dave Cutler 1988 年起在微软主导设计，团队核心来自 **DEC**，带着 VMS 和未发布的
+Mica/PRISM 项目的经验。设计目标**写在纸面上**：
+
+1. **可移植性** —— 最初同时支持 i860、MIPS、x86，后来 Alpha、PowerPC、Itanium、x64、ARM64。为此引入 HAL，并用 C 而非汇编写绝大部分内核。
+2. **可靠性与安全性** —— 从第一天就有内核/用户分离、ACL、审计，目标是 C2 级认证。
+3. **多子系统兼容** —— 同一内核之上并行跑 Win32、OS/2 1.x、POSIX 1003.1 三套「人格」。
+4. **可扩展性（SMP）** —— 从 NT 3.1 起就是 SMP 内核，而非事后加锁。
+
+</Fragment>
+<Fragment slot="linux">
+
+1991 年起源于一个学生的终端仿真程序，目标是「在 386 上跑一个能用的类 UNIX」。
+设计原则是**演进式**的：
+
+1. 先能用，再重构。
+2. POSIX 是参照系而非契约。
+3. SMP 支持从 2.0 的 **BKL（大内核锁）**起步——一把锁保护整个内核。
+4. 直到 2.6 才真正细粒度化，BKL 到 **2.6.39（2011）**才彻底删除。
+
+换句话说：NT 在 1993 年就解决的问题，Linux 用了 18 年。
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie">
+NT 是**自上而下设计**的产物，抽象先行；Linux 是**自下而上演进**的产物，实现先行。
+这一条能解释后面 80% 的差异。
+</Verdict>
+
+## 分层结构
+
+### Windows NT
+
+<Stack
+  side="nt"
+  title="NT 的分层执行体"
+  layers={[
+    { name: '用户态', tone: 'user', items: ['应用', 'kernel32 / user32 / gdi32', 'ntdll.dll'], note: 'Win32 子系统 DLL' },
+    { name: '系统进程', tone: 'user', items: ['csrss.exe', 'lsass.exe', 'smss.exe', 'services.exe'], note: '微内核式的用户态服务器' },
+    { divider: 'syscall / SYSENTER —— 特权边界' },
+    { name: 'Executive\n执行体', tone: 'kernel', items: ['Ob 对象管理器', 'Mm 内存', 'Io I/O', 'Ps 进程', 'Se 安全', 'Cc 缓存', 'Cm 注册表', 'Po 电源', 'PnP'], note: '策略、命名、安全、可分页' },
+    { name: 'Kernel (Ke)', tone: 'kernel', items: ['调度器', 'DPC / APC', 'IRQL', '自旋锁', '上下文切换'], note: '不可分页、不做参数校验' },
+    { name: '驱动', tone: 'kernel', items: ['win32k.sys', 'ntfs.sys', 'tcpip.sys', 'storport.sys', '…'] },
+    { name: 'HAL', tone: 'hw', items: ['中断控制器', '定时器', 'DMA', '总线枚举', 'SMP 启动'], note: '平台差异隔离层' },
+    { name: '硬件', tone: 'hw', items: ['CPU', 'APIC', 'PCI', '…'] },
+  ]}
+/>
+
+三个关键点：
+
+- **Kernel 层（Ke）与 Executive 分离。** Ke 只做最原始的事：线程调度、上下文切换、
+  中断分发、IRQL、原始同步对象。它**不可分页、在高 IRQL 下不可抢占、不做参数校验**。
+  Executive 建在其上，处理策略、命名、安全、可分页数据。
+- **HAL（`hal.dll`）** 把中断控制器、时钟、DMA、总线枚举、多处理器启动抽象掉。
+  历史上不同 x86 机型（PIC / APIC / ACPI / 多种 MP 规范）用不同 HAL 二进制，
+  Vista 之后基本收敛为一个。
+- **`win32k.sys` 是设计上的妥协。** NT 3.x 时图形子系统在用户态（csrss），
+  NT 4.0 为性能移入内核——成为后来最大的内核攻击面之一。
+  这是「设计纯洁性让位于性能」的经典案例。
+
+### Linux
+
+<Stack
+  side="linux"
+  title="Linux 的模块化宏内核"
+  layers={[
+    { name: '用户态', tone: 'user', items: ['应用', 'glibc / musl'], note: 'libc 是可替换的便利层' },
+    { divider: 'syscall —— 唯一的稳定契约' },
+    { name: '子系统', tone: 'kernel', items: ['sched/', 'mm/', 'fs/ (VFS)', 'net/', 'ipc/', 'block/', 'security/'], note: '互相直接调用函数，无强制层次' },
+    { name: '驱动', tone: 'kernel', items: ['drivers/ （~60-70% 的代码量）', '可加载模块 .ko'] },
+    { name: '通用服务', tone: 'kernel', items: ['RCU', 'slab/buddy', 'workqueue', 'kobject/sysfs', 'lockdep', 'tracing'] },
+    { name: 'arch/', tone: 'hw', items: ['x86', 'arm64', 'riscv', 's390', '… 20+'], note: '编译期宏 + asm/ 头文件，非运行时层' },
+    { name: '硬件', tone: 'hw', items: ['CPU', 'irq_chip', 'clocksource', 'DT / ACPI'] },
+  ]}
+/>
+
+- **没有 HAL 这一层。** 体系结构差异靠 `arch/` 目录 + 大量编译期宏解决。
+  运行时的平台差异（如中断控制器）靠 `irq_chip`、`clocksource`、设备树等
+  **运行时抽象结构体**处理，但它们分散在各子系统里，不是一个统一的「层」。
+- **没有 Executive / Kernel 的分层。** `mm/`、`fs/`、`net/` 互相直接调用，
+  边界靠约定和 `EXPORT_SYMBOL` 维持，不是强制的架构层次。
+- **可加载模块是唯一的扩展点**，但模块与内核共享同一地址空间、同一符号表，
+  没有版本化 ABI。
+
+## 「混合内核」到底是什么意思
+
+常见说法：「NT 是混合内核，Linux 是宏内核。」这句话需要限定。
+
+<Tabs>
+<TabItem label="支持「混合」的论据">
+
+- 内核层（Ke）的规模和职责确实接近微内核：调度 + IPC 原语 + 中断分发。
+- NT 4.0 之前，图形、打印在用户态子系统进程中；POSIX / OS2 子系统是独立用户态进程，
+  通过 LPC 通信——**典型的微内核服务器模式**。
+- 至今仍有大量服务在用户态特权进程里：`lsass`（安全策略）、`csrss`（Win32 会话）、
+  `smss`（会话管理器）。**UMDF 允许驱动完全跑在用户态。**
+- **ALPC** 是内核提供的一等 IPC 机制，Windows 的 RPC / COM 大量依赖它——
+  微内核式的通信基础设施。
+
+</TabItem>
+<TabItem label="反对「混合」的论据">
+
+- 文件系统、网络栈、绝大多数驱动、图形（`win32k`）全在内核态，与宏内核无异。
+- **崩溃域没有隔离**：一个内核驱动的 bug 一样蓝屏。
+- 服务之间是**直接函数调用**，不是消息传递。
+
+</TabItem>
+</Tabs>
+
+<Verdict winner="tie" label="准确说法">
+NT 是一个**分层的宏内核，保留了微内核的结构性痕迹和若干用户态服务器**。
+Linux 是一个**模块化的宏内核，几乎不保留用户态服务器**。
+两者在崩溃隔离性上并无本质差别。
+
+这个「结构性痕迹」在 1993 年是可靠性优点，在 2016 年的容器时代却成了负债——
+详见[第 09 篇](/NTlinux/virtualization/#容器)。
+</Verdict>
+
+## 对象管理器：NT 最有特色的设计
+
+NT 有一个 Linux 完全没有对应物的核心组件：**对象管理器（Object Manager, Ob）**。
+
+内核中几乎一切都是**对象**——进程、线程、文件、事件、互斥体、信号量、定时器、
+注册表键、令牌、节（section）、设备、驱动、符号链接、作业、端口、窗口站、桌面……
+
+<Mermaid
+  title="NT 的统一对象命名空间（可用 Sysinternals 的 winobj.exe 实际浏览）"
+  code={`
+flowchart LR
+  R(("\\ 根")) --> D["\\Device"]
+  R --> G["\\GLOBAL??"]
+  R --> B["\\BaseNamedObjects"]
+  R --> Reg["\\Registry"]
+  R --> KO["\\KernelObjects"]
+  R --> S["\\Sessions"]
+  D --> D1["HarddiskVolume3"]
+  D --> D2["Tcp"]
+  D --> D3["Afd"]
+  G --> G1["C: <br/><i>符号链接</i>"]
+  G1 -. 指向 .-> D1
+  G --> G2["PhysicalDrive0"]
+  B --> B1["MyAppMutex"]
+  B --> B2["Local\\SM0:..."]
+  Reg --> R1["MACHINE"]
+  Reg --> R2["USER"]
+  KO --> K1["LowMemoryCondition"]
+  classDef root fill:#4f46e5,stroke:#3730a3,color:#fff
+  classDef dir fill:#eef2ff,stroke:#6366f1
+  class R root
+  class D,G,B,Reg,KO,S dir
+`}
+/>
+
+每个对象有统一的头部：
+
+```c title="对象头（概念示意，实际字段随版本变化）"
+struct OBJECT_HEADER {
+    LONG_PTR      PointerCount;      // 内核引用计数
+    LONG_PTR      HandleCount;       // 句柄计数
+    POBJECT_TYPE  Type;              // 类型对象：定义方法表
+                                     //   OpenProcedure / CloseProcedure
+                                     //   DeleteProcedure / ParseProcedure
+                                     //   SecurityProcedure / QueryNameProcedure
+    UCHAR         NameInfoOffset;            // 可选的名字信息
+    UCHAR         SecurityDescriptorOffset;  // ACL
+    UCHAR         Flags;
+    /* ... */
+    QUAD          Body;              // 类型特定的体（EPROCESS / FILE_OBJECT / …）
+};
+```
+
+由此获得**四项统一能力**：
+
+| 能力 | 实现 | 用户可见的效果 |
+|---|---|---|
+| 统一命名 | `ParseProcedure` 沿层次名解析 | `\Device\...`、`\Registry\...`、`\??\C:` 同一个命名空间 |
+| 统一生命周期 | `PointerCount` + `HandleCount` | 句柄归零触发 Close，引用归零触发 Delete |
+| 统一安全 | 每个命名对象带安全描述符 | 创建/打开时统一走 `SeAccessCheck` |
+| 统一等待 | 可分发对象内嵌 `DISPATCHER_HEADER` | 一个 `WaitForMultipleObjects` 等待任意组合 |
+
+第四项尤其值得强调：
+
+```c title="NT：一个 API 等待任意异构对象"
+HANDLE h[4] = {
+    hProcess,        // 进程退出
+    hFileIoEvent,    // 文件 I/O 完成
+    hTimer,          // 可等待定时器
+    hSemaphore       // 信号量
+};
+// 阻塞直到其中任意一个就绪 —— 无需任何适配
+DWORD idx = WaitForMultipleObjects(4, h, FALSE, 5000);
+```
+
+### Linux 的对应物是分裂的
+
+| 能力 | Linux 的做法 |
+|---|---|
+| 命名 | 文件系统路径（VFS）+ 各自独立的命名空间（SysV IPC key、netlink、abstract socket…） |
+| 生命周期 | `struct kref` / `kobject` 引用计数，但**每个子系统自己管理** |
+| 安全 | inode 权限位 + LSM 钩子；非文件对象用各自的 `ipc_perm` |
+| 统一等待 | **历史上没有**。`select`/`poll` 只能等 fd |
+
+Linux 的「万物皆文件」其实一直不彻底，直到最近十几年才通过 `*fd` 系列 syscall
+补成「**万物皆文件描述符**」：
+
+<Timeline
+  side="linux"
+  title="Linux 用 20 年把「万物」塞进 fd"
+  items={[
+    { year: '2002', title: 'epoll', body: 'O(1) 就绪通知，但只能等 fd' },
+    { year: '2007', title: 'signalfd / timerfd / eventfd', body: '信号、定时器、用户事件终于变成 fd，可以进 epoll 了', highlight: true },
+    { year: '2005', title: 'inotify', body: '文件系统事件变成 fd' },
+    { year: '2019', title: 'pidfd', body: '进程句柄变成 fd —— 解决了 PID 复用竞态，语义上等价于 NT 的进程句柄' },
+    { year: '2019', title: 'io_uring', body: '提交/完成队列，异步操作本身也可以被等待', highlight: true },
+  ]}
+/>
+
+```c title="Linux：需要先把每种事件「转」成 fd"
+int sfd = signalfd(-1, &mask, SFD_CLOEXEC);      // 信号 → fd
+int tfd = timerfd_create(CLOCK_MONOTONIC, 0);    // 定时器 → fd
+int pfd = pidfd_open(child_pid, 0);              // 进程 → fd
+int efd = epoll_create1(EPOLL_CLOEXEC);
+
+// 逐个注册，然后才能统一等待
+for (int fd : {sfd, tfd, pfd, sock}) {
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+    epoll_ctl(efd, EPOLL_CTL_ADD, fd, &ev);
+}
+struct epoll_event out[8];
+int n = epoll_wait(efd, out, 8, 5000);
+```
+
+<Verdict winner="tie">
+功能上，Linux 今天已经追平了 NT 对象管理器的**统一等待**能力，
+但**没有统一命名和统一 ACL**——你无法给一个信号量挂 ACL，也无法在一棵树里
+`ls` 出所有内核对象。
+
+反过来，NT 对象管理器的代价是真实的：额外的间接层、每次对象访问的**引用计数原子操作**
+（多核上的缓存行乒乓，见[第 06 篇的 RCU 对比](/NTlinux/concurrency/#rcu-linux-的独门武器)）、
+更复杂的死锁面。
+</Verdict>
+
+## 配置存储：注册表 vs 无配置库
+
+<Compare>
+<Fragment slot="nt">
+
+`Cm`（配置管理器）是**内核组件**，注册表是内核数据结构：hive 文件 + 内存映射 + 事务日志。
+
+```c title="驱动在内核里直接读配置"
+RTL_QUERY_REGISTRY_TABLE tbl[2] = {0};
+ULONG level = 0, dflt = 3;
+tbl[0].Name          = L"DebugLevel";
+tbl[0].EntryContext  = &level;
+tbl[0].Flags         = RTL_QUERY_REGISTRY_DIRECT;
+tbl[0].DefaultType   = REG_DWORD;
+tbl[0].DefaultData   = &dflt;
+tbl[0].DefaultLength = sizeof(ULONG);
+
+RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+                       RegistryPath->Buffer, tbl, NULL, NULL);
+```
+
+注册表键是对象管理器里的对象，因此**自动获得** ACL、变更通知
+（`RegNotifyChangeKeyValue`）、事务（KTM）。PnP 用注册表描述整棵设备树。
+
+</Fragment>
+<Fragment slot="linux">
+
+内核**没有配置数据库**。配置来自五个互不相干的渠道：
+
+```bash
+# 1. 内核命令行
+cat /proc/cmdline
+
+# 2. 模块参数（加载时或运行时）
+modprobe i915 enable_psr=0
+cat /sys/module/i915/parameters/enable_psr
+
+# 3. sysfs 运行时节点
+echo 1 > /sys/block/nvme0n1/queue/nomerges
+
+# 4. sysctl
+sysctl -w vm.swappiness=10
+
+# 5. 设备树 / ACPI（硬件描述，非策略）
+dtc -I fs /sys/firmware/devicetree/base
+```
+
+`/etc` 下的文本文件**内核完全不知道**——那是 udev / systemd 的事。
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie">
+Windows 驱动的配置是内核可原子读取、带 ACL、可事务的；Linux 驱动的配置基本靠
+模块参数和 sysfs，策略全推给用户态。
+
+Linux 的做法更松散但**更容易调试**（`cat` / `echo` 即可）；NT 的做法更结构化但
+**需要专门工具**，且注册表本身成为了一个著名的复杂度来源。
+</Verdict>
+
+## 设计哲学的一句话总结
+
+| | Windows NT | Linux |
+|---|---|---|
+| 抽象策略 | **一个大统一抽象**（对象），所有子系统受益 | **多个专用抽象**，各自最优，靠 fd 逐步统一 |
+| 兼容性承诺 | 对**驱动和应用**都承诺，代价是内核背负历史包袱 | 只对**应用**承诺，内核内部随时重构 |
+| 演进方式 | 大版本设计、内部评审、向后兼容优先 | 增量补丁、公开评审、正确性优先于兼容 |
+| 谁定义正确 | 规范文档（WDK 文档、DDI 契约） | 代码本身 + 维护者判断 |
+| 应对错误设计 | **保留并包装**（`Nt` vs `Zw`，多代驱动模型并存） | **删除或替换**（BKL、devfs、O_DIRECT 语义变动） |
+
+<Aside type="tip" title="下一篇">
+[02 · 进程、线程与调度](/NTlinux/process-scheduling/) —— 为什么 Windows 生态偏爱线程池，
+而 UNIX 生态偏爱 `fork`？
+</Aside>

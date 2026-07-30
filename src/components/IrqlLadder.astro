@@ -1,0 +1,77 @@
+---
+/**
+ * NT 的 IRQL 数轴 vs Linux 的正交上下文标志——本对比中最核心的一张图。
+ */
+const irql = [
+  { n: '31', name: 'HIGH_LEVEL', note: 'bugcheck / 冻结 CPU', tone: 'top' },
+  { n: '30–29', name: 'POWER / IPI', note: '电源失败、处理器间中断', tone: 'top' },
+  { n: '28', name: 'CLOCK_LEVEL', note: '时钟中断', tone: 'top' },
+  { n: '27', name: 'PROFILE / SYNCH', note: '性能采样、调度器同步', tone: 'top' },
+  { n: '3–26', name: 'DIRQL', note: '设备中断（由 HAL 映射）', tone: 'dev' },
+  {
+    n: '2',
+    name: 'DISPATCH_LEVEL',
+    note: '调度器 + DPC。≥ 此级：不可睡眠、不可缺页、不可碰分页内存',
+    tone: 'crit',
+  },
+  { n: '1', name: 'APC_LEVEL', note: '内核 APC 交付；可阻塞', tone: 'ok' },
+  { n: '0', name: 'PASSIVE_LEVEL', note: '普通线程代码；什么都能做', tone: 'ok' },
+];
+
+const linux = [
+  { bits: 'bit 20', name: 'NMI', note: '不可屏蔽中断' },
+  { bits: 'bits 16–19', name: 'hardirq count', note: '正在跑硬中断处理' },
+  { bits: 'bits 8–15', name: 'softirq count', note: 'local_bh_disable / 跑 softirq' },
+  { bits: 'bits 0–7', name: 'preempt count', note: 'preempt_disable 嵌套' },
+];
+---
+
+<div class="irql-wrap">
+  <figure class="irql-fig">
+    <figcaption>NT：<b>一个数轴</b>决定一切</figcaption>
+    <div class="irql-ladder">
+      {
+        irql.map((l) => (
+          <div class:list={['irql-row', `ir-${l.tone}`]}>
+            <code class="irql-n">{l.n}</code>
+            <div class="irql-t">
+              <b>{l.name}</b>
+              <span>{l.note}</span>
+            </div>
+          </div>
+        ))
+      }
+    </div>
+    <p class="irql-foot">
+      提升 IRQL <em>同时</em>屏蔽中断、禁止调度、禁止访问分页内存。
+      WDK 为每个内核 API 标注了 IRQL 要求，SDV 可静态验证。
+    </p>
+  </figure>
+
+  <figure class="irql-fig">
+    <figcaption>Linux：<b>几个正交开关</b>，编码在 <code>preempt_count</code></figcaption>
+    <div class="pcount">
+      {
+        linux.map((l) => (
+          <div class="pc-row">
+            <code class="pc-bits">{l.bits}</code>
+            <div class="irql-t">
+              <b>{l.name}</b>
+              <span>{l.note}</span>
+            </div>
+          </div>
+        ))
+      }
+    </div>
+    <div class="pc-ops">
+      <div><code>preempt_disable()</code><span>只禁抢占，中断照来</span></div>
+      <div><code>local_bh_disable()</code><span>只禁软中断</span></div>
+      <div><code>local_irq_disable()</code><span>只关本 CPU 硬中断</span></div>
+      <div><code>spin_lock_irqsave()</code><span>三者叠加 + 拿锁</span></div>
+    </div>
+    <p class="irql-foot">
+      更细粒度（可以只禁抢占不关中断）、更快（无特权指令，只是 per-CPU 计数），
+      代价是规则分散，靠 <code>might_sleep()</code> 与 lockdep 运行时兜底。
+    </p>
+  </figure>
+</div>

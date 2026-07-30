@@ -1,0 +1,456 @@
+---
+title: 02 · 进程、线程与调度
+description: EPROCESS/ETHREAD vs task_struct、32 级优先级 vs EEVDF、抢占模型、APC vs 信号
+sidebar:
+  order: 2
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import Timeline from '../../components/Timeline.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+## 核心模型：进程和线程是不是同一种东西
+
+这是本章、也是两个系统在应用层面差异最大的一处。
+
+<Mermaid
+  title="NT：进程是容器，线程是唯一可调度实体；Linux：只有一种 task，靠共享程度区分"
+  code={`
+flowchart TB
+  subgraph NT["Windows NT —— 两种对象"]
+    direction TB
+    EP["<b>EPROCESS</b><br/>地址空间 (VAD 树)<br/>句柄表 · 令牌 · 配额<br/><i>不可调度</i>"]
+    T1["<b>ETHREAD</b> #1<br/>内核栈 · TEB<br/>优先级 · 亲和性"]
+    T2["<b>ETHREAD</b> #2"]
+    T3["<b>ETHREAD</b> #3"]
+    EP --- T1
+    EP --- T2
+    EP --- T3
+    SCHED1(["调度器只看 ETHREAD"]) -.-> T1
+    SCHED1 -.-> T2
+    SCHED1 -.-> T3
+  end
+  subgraph LX["Linux —— 一种 task，共享度可任意拼装"]
+    direction TB
+    K1["<b>task_struct</b> A<br/>tgid=100 pid=100"]
+    K2["<b>task_struct</b> B<br/>tgid=100 pid=101"]
+    K3["<b>task_struct</b> C<br/>tgid=200 pid=200"]
+    MM["mm_struct<br/><i>地址空间</i>"]
+    FL["files_struct<br/><i>fd 表</i>"]
+    MM2["mm_struct"]
+    K1 --> MM
+    K2 --> MM
+    K1 --> FL
+    K2 --> FL
+    K3 --> MM2
+    SCHED2(["调度器看 task_struct"]) -.-> K1
+    SCHED2 -.-> K2
+    SCHED2 -.-> K3
+  end
+  classDef proc fill:#eef2ff,stroke:#6366f1,stroke-width:2px
+  classDef thr fill:#e0e7ff,stroke:#4f46e5
+  classDef task fill:#fffbeb,stroke:#d97706,stroke-width:2px
+  classDef res fill:#fef3c7,stroke:#b45309,stroke-dasharray:4 3
+  class EP proc
+  class T1,T2,T3 thr
+  class K1,K2,K3 task
+  class MM,MM2,FL res
+`}
+/>
+
+<Compare>
+<Fragment slot="nt">
+
+进程和线程是**两种不同的对象类型**：
+
+- `EPROCESS`：地址空间、句柄表、令牌、作业归属、配额。**不是可调度实体，只是容器。**
+- `ETHREAD` / `KTHREAD`：**唯一的可调度实体**。内核栈、TEB、优先级、等待块、APC 队列。
+
+```c
+// 创建进程 = 建地址空间 + 映射镜像 + 解析导入
+//           + 创建初始线程 + 通知 csrss
+CreateProcessW(L"C:\\app.exe", cmdline,
+               NULL, NULL, FALSE, 0,
+               NULL, NULL, &si, &pi);
+
+// 没有 fork()。想复制自己？只能重新 exec 自己再 IPC 传状态。
+```
+
+**进程创建显著贵于 Linux**（通常 10× 量级）。
+
+</Fragment>
+<Fragment slot="linux">
+
+**只有一种可调度实体：`task_struct`。**
+进程与线程的区别**只是共享了多少资源**：
+
+```c
+// 线程：共享地址空间 + fd 表 + 信号处理 + 线程组
+clone(CLONE_VM | CLONE_FS | CLONE_FILES |
+      CLONE_SIGHAND | CLONE_THREAD, ...);
+
+// 进程：什么都不共享（COW 复制页表）
+clone(SIGCHLD, ...);   /* 即 fork() */
+
+// 也可以任意拼装：共享地址空间但独立 fd 表
+clone(CLONE_VM, ...);          // ← NT 做不到这种自由组合
+```
+
+- `tgid` = 用户看到的 PID；`pid` = 内核里的线程 ID（用户态叫 TID）
+- **`fork()` 靠 COW，只复制页表**，极便宜
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie" label="后果：两种生态">
+Windows 进程创建昂贵 → 生态偏好**线程池 + IOCP**，`CreateProcess` 慎用。<br />
+Linux 进程创建便宜 → 生态偏好 **fork/exec、多进程服务器、容器**。
+
+这不是谁更优，是两套自洽的工程传统。移植时最痛的也正是这里——
+Cygwin 与 WSL1 都为模拟 `fork()` 付出了巨大代价且性能很差。
+</Verdict>
+
+## 调度器
+
+### Windows：32 级优先级 + 优先级提升
+
+<Mermaid
+  title="NT 的 32 级优先级带；用户态通过「进程优先级类 × 线程相对优先级」两维映射"
+  code={`
+flowchart LR
+  subgraph RT["16–31 实时优先级"]
+    direction TB
+    R1["31 …… 24 REALTIME_PRIORITY_CLASS"]
+    R2["16 —— 不参与动态调整<br/><i>不会被提升，也不会被衰减</i>"]
+  end
+  subgraph DY["1–15 动态优先级"]
+    direction TB
+    D1["13 HIGH · 10 ABOVE_NORMAL"]
+    D2["<b>8 NORMAL</b>（默认）"]
+    D3["6 BELOW_NORMAL · 4 IDLE"]
+    D4["1 最低"]
+  end
+  Z["0 零页线程（专用）"]
+  RT --> DY --> Z
+  classDef rt fill:#fee2e2,stroke:#dc2626
+  classDef dy fill:#eef2ff,stroke:#6366f1
+  classDef z fill:#f1f5f9,stroke:#94a3b8
+  class RT,R1,R2 rt
+  class DY,D1,D2,D3,D4 dy
+  class Z z
+`}
+/>
+
+算法本质是**多级反馈队列 + 时间片轮转**：每个优先级一个就绪队列，
+取最高非空队列的队首，同优先级轮转。
+
+**时间片（quantum）**：客户端版默认约 2 个时钟节拍（~20–30 ms），
+服务器版默认 12 节拍（~180 ms，减少上下文切换）。
+
+**优先级提升（priority boost）**是 NT 的特色，用于弥补静态优先级的不足：
+
+| 触发 | 提升量 | 目的 |
+|---|---|---|
+| 磁盘 I/O 完成 | +1 | 让 I/O 密集线程尽快继续 |
+| 网络 I/O 完成 | +2 | 同上，网络延迟更敏感 |
+| 键盘输入 | +6 | 交互响应 |
+| 声音设备 | +8 | 避免音频卡顿 |
+| 等待事件/信号量满足 | +1 | 减少唤醒延迟 |
+| 前台窗口进程被唤醒 | 提升 + 双倍时间片 | 桌面手感 |
+| **饥饿避免** | 临时提到 **15** + 双倍时间片 | Balance Set Manager 每秒扫描，救援等待 >4 秒的线程 |
+
+提升后**每个时间片衰减 1**，直到回到基优先级。
+
+<Aside type="caution" title="饥饿救援不是优先级继承">
+那条「等待超过 4 秒就提到 15」的规则是**粗糙的补救**，不是优先级继承（PI）。
+它无法解决真正的优先级反转——低优先级线程持有高优先级线程需要的锁时，
+NT 并不会把锁持有者提到等待者的优先级。这从根本上限制了 NT 的实时能力。
+</Aside>
+
+### Linux：多调度类 + EEVDF
+
+Linux 有**多个调度类**，按固定优先顺序遍历：
+
+<Mermaid
+  title="调度类链：前一个类有可运行任务，后面的类就永远轮不到"
+  code={`
+flowchart LR
+  A["stop_sched_class<br/><i>CPU 热插拔 / 迁移</i>"]
+  B["dl_sched_class<br/><b>SCHED_DEADLINE</b><br/>EDF + CBS + 准入控制"]
+  C["rt_sched_class<br/><b>SCHED_FIFO / RR</b><br/>优先级 1–99"]
+  D["fair_sched_class<br/><b>SCHED_OTHER / BATCH / IDLE</b><br/>CFS → EEVDF"]
+  E["idle_sched_class<br/><i>swapper</i>"]
+  A --> B --> C --> D --> E
+  classDef s fill:#fffbeb,stroke:#d97706
+  classDef hi fill:#fef3c7,stroke:#b45309,stroke-width:2px
+  class A,E s
+  class B,C,D hi
+`}
+/>
+
+普通任务调度器的演进：
+
+<Timeline
+  side="linux"
+  title="Linux 普通任务调度器四代"
+  items={[
+    {
+      year: '≤ 2.4',
+      title: 'O(n) 调度器',
+      body: '每次调度遍历所有可运行任务，计算 goodness 值取最大。',
+      bad: '任务数一多就线性变慢，SMP 下还有全局锁。',
+    },
+    {
+      year: '2.6.0',
+      title: 'O(1) 调度器',
+      body: 'active / expired 双数组 + 优先级位图，取位图最低位即可，恒定时间。用启发式规则判断「交互性」并给予奖惩。',
+      bad: '启发式经常判错——编译任务被当成交互任务，视频播放被当成批处理。参数难以调优。',
+    },
+    {
+      year: '2.6.23',
+      title: 'CFS 完全公平调度',
+      body: '取消「交互性」猜测。核心是 vruntime = 实际运行时间 ÷ 权重（权重由 nice 查表，每降 1 nice ≈ +10% CPU）。红黑树按 vruntime 排序，永远选最小的。',
+      bad: '延迟敏感任务只能靠调 nice 值间接表达需求，本质上还是 hack。',
+      highlight: true,
+    },
+    {
+      year: '6.6 (2023)',
+      title: 'EEVDF 取代 CFS 的挑选逻辑',
+      body: '引入 lag（应得时间与实际所得之差）与每任务 slice。只有 lag ≥ 0（eligible）的任务参与竞争，其中选虚拟截止期最早的。任务可主动请求短 slice 换取更早被调度。',
+      highlight: true,
+    },
+  ]}
+/>
+
+```c title="CFS/EEVDF 的核心：vruntime 按权重缩放"
+// kernel/sched/fair.c —— 概念简化
+static void update_curr(struct cfs_rq *cfs_rq)
+{
+    struct sched_entity *curr = cfs_rq->curr;
+    u64 delta_exec = now - curr->exec_start;
+
+    curr->sum_exec_runtime += delta_exec;
+    // 权重越大，vruntime 走得越慢 → 越容易被选中
+    curr->vruntime += calc_delta_fair(delta_exec, curr);
+
+    update_min_vruntime(cfs_rq);
+}
+
+// nice 值 → 权重查表（nice 0 = 1024）
+const int sched_prio_to_weight[40] = {
+ /* -20 */ 88761, 71755, 56483, 46273, 36291,
+ /*  -5 */ 29154, 23254, 18705, 14949, 11916,
+ /*   0 */  1024,   820,   655,   526,   423,   // ← nice 0 在这里
+ /*   5 */   335,   272,   215,   172,   137,
+ /*  15 */    36,    29,    23,    18,    15,
+};
+```
+
+```c title="EEVDF：延迟敏感任务终于能直接表达需求"
+struct sched_attr attr = {
+    .size           = sizeof(attr),
+    .sched_policy   = SCHED_OTHER,
+    .sched_nice     = 0,
+    // 6.6+：请求 1ms 的时间片。更短的 slice = 更早的虚拟截止期
+    // = 被更快调度到，代价是拿到的 CPU 总量不变但切换更频繁。
+    .sched_runtime  = 1 * 1000 * 1000,
+};
+sched_setattr(0, &attr, 0);
+```
+
+### Linux 独有的调度机制
+
+| 机制 | 说明 | NT 对应物 |
+|---|---|---|
+| **cgroup v2 组调度** | CPU 时间按 cgroup 层次公平分配，`cpu.weight` / `cpu.max` 带宽限流。容器 CPU 限额的基础 | Job Object 的 CPU rate control（Win8+），能力弱得多 |
+| **sched_domain 负载均衡** | SMT → MC(LLC) → NUMA node → 跨 NUMA 的层次，周期性 + 唤醒时 + idle 时三种触发 | 有每 CPU 队列与理想处理器，但层次抽象没那么显式 |
+| **PELT + util_est** | 几何衰减的负载估计，被调频（schedutil）与 EAS 共用 | 无等价的统一负载模型 |
+| **EAS 能量感知调度** | 针对 big.LITTLE，用能量模型选最省电且够快的 CPU。移动端标配 | Win11 支持 Intel Thread Director（硬件协作） |
+| **`sched_ext`（6.12）** | **用 eBPF 写调度策略，运行时热插拔整个调度器** | 无。这是 Linux 独有的开放度 |
+| **NOHZ_FULL** | tickless，单任务运行的 CPU 可完全停掉时钟中断。HPC / 低延迟 | 有 tickless 但没做到这个程度 |
+
+## 抢占模型
+
+<Compare>
+<Fragment slot="nt">
+
+内核**始终可抢占**——只要 IRQL &lt; `DISPATCH_LEVEL`。
+抢占由 DPC 在 `DISPATCH_LEVEL` 完成。
+
+在 ≥ `DISPATCH_LEVEL` 时**不可调度**，这是硬约束，无法配置。
+
+</Fragment>
+<Fragment slot="linux">
+
+编译期 / 运行时**可选**：
+
+| 配置 | 行为 |
+|---|---|
+| `PREEMPT_NONE` | 内核态不抢占，吞吐最优（服务器） |
+| `PREEMPT_VOLUNTARY` | 加显式 `might_resched()` 抢占点 |
+| `PREEMPT` | 内核可抢占（临界区外），桌面默认 |
+| **`PREEMPT_RT`** | **2024 年 6.12 完全合入主线**。自旋锁变可睡眠 rtmutex、中断线程化、优先级继承 |
+| `PREEMPT_DYNAMIC` | 运行时用 static key 切换（`preempt=` 参数） |
+| `PREEMPT_LAZY`（6.13+） | 区分「必须立刻抢占」与「可推迟到下个抢占点」 |
+
+</Fragment>
+</Compare>
+
+<Verdict winner="linux" label="实时性：Linux 明显更强">
+通过 `PREEMPT_RT`，Linux 可以变成**真正的硬实时系统**：优先级继承（PI-futex + rtmutex）、
+有界中断延迟（中断线程化）、`SCHED_DEADLINE` 的 EDF 保证与准入控制。
+
+**NT 做不到**——它没有优先级继承，高 IRQL 段不可抢占且时长不受形式化约束。
+要在 Windows 上做硬实时必须用第三方 hypervisor 方案（如 IntervalZero RTX）
+在 NT 之下插一层。
+</Verdict>
+
+## 上下文切换与栈
+
+| | NT | Linux |
+|---|---|---|
+| 内核栈 | 12 KB (x86) / 24 KB (x64)，**可被换出**（线程长期等待时） | 16 KB (x86_64)，**永不换出**；`VMAP_STACK` 提供保护页 |
+| 切换路径 | `KiSwapContext` → `SwapContext` | `context_switch()` → `switch_mm()` + `switch_to()` |
+| 同进程线程切换 | 不换 CR3 | 同上；`lazy TLB` 让内核线程借用上一个 `mm` |
+| PCID / ASID | 支持 | 支持（KPTI 下用两个 PCID） |
+| Meltdown 缓解 | **KVA Shadow** | **KPTI** |
+
+<Aside type="note">
+KVA Shadow 与 KPTI 原理完全相同：用户态运行时不映射内核页表，只留 trampoline。
+命名不同而已——这是少数两边独立收敛到同一方案的例子。
+</Aside>
+
+## 纤程、UMS 与协程
+
+<Compare>
+<Fragment slot="nt">
+
+- **Fiber**（纤程）：纯用户态协作式，`CreateFiber` / `SwitchToFiber`，**无内核参与**。
+- **UMS（User-Mode Scheduling）**（Win7–Win10）：用户态调度器接管一组线程，
+  **系统调用阻塞时收到通知**。功能强大但复杂，x64 限定，**Windows 11 已废弃移除**。
+- 当下方向：用户态 Task / 协程库（.NET `Task`、C++20 coroutine）。
+
+</Fragment>
+<Fragment slot="linux">
+
+无内核纤程。用户态协程（Go goroutine、`ucontext`、C++20 coroutine）自行实现。
+
+内核侧给的是**通用机制**而非产品：
+
+- `rseq`（重启序列）—— 无锁 per-CPU 数据结构
+- `futex2` / `futex_waitv` —— 多地址等待
+- `io_uring` —— 异步不阻塞，从根上避免了「阻塞时通知调度器」的需求
+- `sched_ext` —— 干脆让你自己写调度器
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie">
+一贯的差异：**NT 给具体产品**（Fiber、UMS、线程池 API、IOCP），
+**Linux 给通用机制**（rseq、futex2、io_uring、sched_ext）。
+
+有趣的是 UMS 已被移除而 `sched_ext` 刚刚合入——两边在「用户态参与调度」这件事上
+走了相反的方向。
+</Verdict>
+
+## 线程本地存储与线程池
+
+| | NT | Linux |
+|---|---|---|
+| TLS | **TEB**（`gs:[0]`），静态 TLS + `TlsAlloc` 动态槽。**内核定义并维护** | TCB 由 **libc** 管理；`__thread` 的 TLS 模型由 ELF ABI 定义，内核只提供 `arch_prctl(ARCH_SET_FS)` |
+| 线程池 | **内核参与**：`CreateThreadpool*` 与 IOCP 集成，**内核感知线程阻塞并动态调整并发度** | **纯用户态**：glibc 无线程池，libuv / TBB / Go runtime 各自实现，内核不参与 |
+
+```c title="NT：内核感知的线程池并发度控制"
+// IOCP 创建时指定并发度（通常 = CPU 数）
+HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+
+// 内核维护「当前有多少线程在跑」。当一个工作线程阻塞在别处时，
+// 内核自动放行另一个线程去取完成包，维持活跃线程数 ≈ CPU 数。
+// 这个「感知阻塞」的能力用户态无法自行实现。
+GetQueuedCompletionStatus(iocp, &bytes, &key, &ovl, INFINITE);
+```
+
+## 进程组织与资源限制
+
+| 概念 | NT | Linux |
+|---|---|---|
+| 资源限制 | **Job Object**：CPU 时间/速率、内存上限、进程数、UI 限制；可嵌套（Win8+） | **cgroup v2**：cpu / memory / io / pids / hugetlb…层次化、可委派 |
+| 进程树 | 父子关系弱（父退出不影响子），靠 Job 做树管理 | 父子关系强（孤儿 reparent 到 init/subreaper） |
+| 隔离 | **Silo**（Server Silo = 容器；App Silo = AppContainer） | **namespace**：pid / mnt / net / uts / ipc / user / cgroup / time |
+| 会话 | Session（Session 0 隔离服务） | session + 进程组（POSIX tty 语义） |
+
+## 信号 vs APC：最难移植的一处
+
+<Compare>
+<Fragment slot="nt">
+
+**NT 没有信号。** 对应机制是三套：
+
+**1. APC（异步过程调用）**
+
+```c
+// 向指定线程队列投递一个回调
+QueueUserAPC(MyApcProc, hThread, (ULONG_PTR)ctx);
+
+// 关键：用户 APC 只在线程进入「可警告等待」时执行
+SleepEx(1000, TRUE);              // ← TRUE = alertable
+WaitForSingleObjectEx(h, INF, TRUE);
+// 不会随意打断线程 → 没有信号的重入噩梦
+```
+
+**2. SEH（结构化异常处理）**——内核态用户态统一模型：
+
+```c
+__try {
+    *(int*)0 = 1;                  // 硬件异常
+} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+            ? EXCEPTION_EXECUTE_HANDLER
+            : EXCEPTION_CONTINUE_SEARCH) {
+    // 可以安全地在这里做任何事
+}
+```
+
+**3. 调试端口 / VEH** —— 进程外观察者。
+
+</Fragment>
+<Fragment slot="linux">
+
+**POSIX 信号**：32 标准 + 32 实时信号。
+
+```c
+struct sigaction sa = {
+    .sa_sigaction = handler,
+    .sa_flags     = SA_SIGINFO | SA_RESTART,
+};
+sigaction(SIGUSR1, &sa, NULL);
+
+// 内核在返回用户态时构造信号栈帧，
+// 可以打断任意指令 —— 包括 malloc 内部
+void handler(int sig, siginfo_t *si, void *uc) {
+    // 只能调用「异步信号安全」函数！
+    // printf / malloc / 大多数库函数都不安全
+    write(2, "hit\n", 4);          // ✓
+    // printf("hit\n");            // ✗ 可能死锁
+}
+```
+
+语义复杂：可重入性、`EINTR`、信号与线程的交互、
+哪个线程收到信号取决于屏蔽字……
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie">
+POSIX 信号**强大但语义脏**——异步中断任意指令，严重限制处理器内可调用的函数。
+APC **更受控但表达力弱**——不能异步打断一个纯计算循环。
+
+Ctrl+C 在 Windows 上甚至不走这两条路：csrss 在目标进程中**创建一个新线程**执行控制处理器。
+移植 UNIX 软件到 Windows 时，信号是最难的部分之一。
+</Verdict>
+
+<Aside type="tip" title="下一篇">
+[03 · 内存管理](/NTlinux/memory/) —— 工作集 vs 全局 LRU，
+以及「为什么 Linux 有 OOM Killer 而 Windows 没有」。
+</Aside>

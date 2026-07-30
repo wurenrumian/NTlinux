@@ -1,0 +1,353 @@
+---
+title: 08 · 系统调用与 ABI
+description: 稳定契约的位置、Nt/Zw 双入口、"不破坏用户态"、子系统与 WSL、Wine 的镜像对称
+sidebar:
+  order: 8
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+这一章讲的是两个内核**最本质的价值观差异**：稳定性承诺放在哪一层。
+
+## 一句话对比
+
+| | Windows NT | Linux |
+|---|---|---|
+| **内核 → 驱动** ABI | **稳定**（跨大版本兼容） | **不稳定**（刻意的） |
+| **内核 → 用户态** ABI | 原生 syscall **不稳定**，Win32 API **稳定** | **syscall 层近乎永久稳定** |
+| 稳定契约的位置 | `kernel32.dll` / `user32.dll` 等**用户态 DLL** | **内核自身的 syscall 表** |
+
+两者恰好**互为镜像**。理解这一点，很多看似奇怪的设计就说得通了。
+
+## Windows 的系统调用
+
+<Mermaid
+  title="NT：稳定面在用户态 DLL；syscall 号是可变的内部实现细节"
+  code={`
+flowchart TB
+  A["应用: CreateFileW(L\\"C:\\\\a.txt\\", ...)"]
+  A --> B["<b>kernel32.dll</b><br/>↓ API Set 重定向<br/>api-ms-win-core-file-l1-*.dll"]
+  B --> C["<b>kernelbase.dll</b>: CreateFileW<br/>路径转换 C:\\a.txt → \\??\\C:\\a.txt<br/>填 OBJECT_ATTRIBUTES"]
+  C --> D["<b>ntdll.dll</b>: NtCreateFile<br/>mov r10, rcx<br/>mov eax, 0x55  ← <i>号随版本变</i><br/>syscall"]
+  D -.ring 3 → ring 0.-> E["KiSystemCall64<br/>→ KiSystemServiceRepeat"]
+  E --> F["<b>SSDT</b> 查表<br/>KeServiceDescriptorTable (~450–500)<br/>KeServiceDescriptorTableShadow (+ win32k ~1200)"]
+  F --> G["nt!NtCreateFile"]
+  classDef stable fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+  classDef fluid fill:#fee2e2,stroke:#dc2626,stroke-dasharray:4 3,color:#7f1d1d
+  class B,C stable
+  class D,F fluid
+`}
+/>
+
+### 系统调用号不稳定，而且是故意的
+
+```nasm
+; Windows 7 x64
+NtCreateFile:  mov r10, rcx | mov eax, 52h | syscall
+; Windows 10 21H2
+NtCreateFile:  mov r10, rcx | mov eax, 55h | syscall
+; Windows 11 24H2 —— 又可能变了
+```
+
+微软**从不承诺** syscall 号。因此任何直接发 syscall 的软件都会在系统更新后崩溃——
+**这正是微软想要的**，用来阻止绕过 API 层的行为。
+
+反作弊、EDR、恶意软件都在做直接 syscall（绕过用户态 hook），
+微软的回应是不断变号 + Control Flow Guard + PatchGuard。
+
+### 两套入口：`Nt*` 与 `Zw*`
+
+同一个函数的两个符号，靠 `RequestorMode`（前一模式）区分信任级别：
+
+```c
+// 用户态经 ntdll 调用 → PreviousMode = UserMode
+//   → ProbeForRead/Write 校验所有指针
+//   → 检查句柄的访问掩码
+//   → 按调用者身份做 ACL 检查
+NtCreateFile(...);
+
+// 内核驱动调用 Zw* → PreviousMode = KernelMode
+//   → 跳过参数探测和访问检查（假定内核代码可信）
+ZwCreateFile(&h, GENERIC_READ, &oa, &iosb, NULL,
+             FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN, 0, NULL, 0);
+```
+
+<Aside type="note" title="一个巧妙的设计">
+同一份实现服务两类调用者，靠一个字段切换「是否信任参数」。
+Linux 的对应做法是 `set_fs()` / `KERNEL_DS`——**这个机制在 5.10 被彻底移除了**，
+因为它太容易被滥用成漏洞（忘记恢复 `fs` = 内核任意地址写）。
+Linux 改用显式的 `kernel_read`/`kernel_write` 等独立函数。
+</Aside>
+
+### 微软的兼容性工程
+
+Windows 的应用兼容性投入是业界传奇：
+
+```
+Application Compatibility Database (sysmain.sdb)
+  ├─ 为数千个【具体程序】打 shim（垫片）
+  ├─ 例：某游戏假设 GetVersion 返回 XP → 就给它返回 XP
+  ├─ 例：某程序读越界 → 分配时多给几个字节
+  └─ 加载时按 EXE 指纹匹配并注入
+```
+
+**结果：1995 年编译的 Win32 程序，绝大多数今天仍能在 Windows 11 上直接运行。**
+这是操作系统史上最强的向后兼容记录。
+
+## Linux 的系统调用
+
+<Mermaid
+  title="Linux：稳定面就是 syscall 表本身；libc 只是可替换的便利层"
+  code={`
+flowchart TB
+  A["应用: open(\\"/a.txt\\", O_RDONLY)"]
+  A --> B["<b>glibc / musl / 直接汇编</b><br/><i>可替换，不是契约</i>"]
+  B --> C["mov eax, 257  ← <b>永久固定</b><br/>syscall"]
+  C -.ring 3 → ring 0.-> D["entry_SYSCALL_64<br/>→ do_syscall_64"]
+  D --> E["<b>sys_call_table[257]</b><br/>号一旦分配，永不改变、永不复用"]
+  E --> F["__x64_sys_openat<br/><i>内部实现可随时重构</i>"]
+  classDef stable fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+  classDef fluid fill:#fef3c7,stroke:#d97706,stroke-dasharray:4 3
+  class C,E stable
+  class B,F fluid
+`}
+/>
+
+### 核心原则：「我们不破坏用户态」
+
+> **WE DO NOT BREAK USERSPACE!** Seriously. ... The kernel serves userspace.
+> That is the only thing it does.
+> <br />— Linus Torvalds（多次重申）
+
+具体表现：
+
+- 系统调用号一旦分配，**永不改变、永不复用**。
+- 废弃的 syscall 保留存根返回 `-ENOSYS`，**不删**。
+- 结构体只能**在尾部追加**字段，用 `size` 参数或 flag 位做版本协商。
+- 新功能加 flag 或**新 syscall**，不改旧行为。
+
+```c title="版本协商的标准模式：把 size 传进去，内核据此判断你用的哪个版本"
+// clone → clone3：结构体参数突破了寄存器数量限制
+struct clone_args args = {
+    .flags       = CLONE_PIDFD | CLONE_NEWUSER,
+    .pidfd       = (__u64)(uintptr_t)&pidfd,
+    .exit_signal = SIGCHLD,
+    .cgroup      = cgroup_fd,        // ← 后加的字段
+};
+clone3(&args, sizeof(args));         // ← 内核用 size 判断你知道多少字段
+
+// stat → statx：用 mask 请求需要的字段
+struct statx stx;
+statx(AT_FDCWD, "f", 0,
+      STATX_BASIC_STATS | STATX_BTIME,   // ← 显式请求创建时间
+      &stx);
+if (stx.stx_mask & STATX_BTIME)
+    printf("btime=%lld\n", (long long)stx.stx_btime.tv_sec);
+
+// open → openat2：带路径解析限制，防止符号链接逃逸
+struct open_how how = {
+    .flags   = O_RDONLY,
+    .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+};
+openat2(dirfd, "user/input", &how, sizeof(how));
+```
+
+<Aside type="caution" title="「回归就是 bug」">
+如果某个内核更新让一个用户程序不工作了，**即使那个程序在依赖未文档化的行为，
+也是内核的错**，必须回退或加兼容代码。
+
+著名案例：pulseaudio 依赖了一个未定义行为；Linus 强硬要求**内核回退**，
+而非要求 pulseaudio 修改。
+</Aside>
+
+### 实际的稳定性边界
+
+| 算不算稳定 ABI？ | |
+|---|---|
+| syscall 号与语义 | ✅ **算**，最强承诺 |
+| `/proc` 输出格式 | ✅ **算**（有程序解析它），改动极其谨慎 |
+| `sysfs` 属性 | ✅ **算**（`Documentation/ABI/` 有 stable/testing/obsolete 分级） |
+| netlink 消息格式 | ✅ 算 |
+| `ioctl` 号与结构体 | ✅ 算 |
+| 内核内部函数、结构体布局 | ❌ **不算** |
+| `EXPORT_SYMBOL` 的符号 | ❌ **不算**（可删可改签名） |
+| tracepoint | ⚠️ 灰色地带（名义上不稳定，删除会被抱怨） |
+| debugfs | ❌ 不算（明确的调试接口） |
+
+## 子系统与「人格」
+
+NT 最初设计为可同时支持多个操作系统人格：
+
+| 子系统 | 状态 |
+|---|---|
+| **Win32** | 唯一存活并繁荣的 |
+| OS/2 1.x | NT 3.1–4.0 有（字符模式），后删除 |
+| POSIX 1003.1 | → Interix → SFU → SUA，Windows 8.1 后删除 |
+| **WSL 1**（2016） | **Pico Process** + `lxcore.sys` 在 NT 内核中**实现 Linux syscall** |
+| **WSL 2**（2019） | 放弃翻译，改在 Hyper-V 轻量 VM 中跑**真正的 Linux 内核** |
+
+<Mermaid
+  title="WSL1：Pico Process —— 一个空进程，所有 syscall 被 lxcore.sys 接管"
+  code={`
+flowchart TB
+  subgraph U["用户态"]
+    ELF["未修改的 Linux ELF 二进制<br/>bash / gcc / apt"]
+  end
+  subgraph K["NT 内核态"]
+    PICO["<b>Pico Process Provider</b><br/>lxss.sys / lxcore.sys"]
+    IMPL["Linux syscall 实现<br/><i>用 NT 原语重建：<br/>fork / mmap / inotify / netlink…</i>"]
+    NT["ntoskrnl 执行体<br/>Mm · Ob · Ps · Io"]
+  end
+  ELF -->|"所有 syscall 被路由到此<br/>而非 SSDT"| PICO
+  PICO --> IMPL
+  IMPL --> NT
+  classDef pico fill:#fef3c7,stroke:#d97706,stroke-width:2px
+  class PICO,IMPL pico
+`}
+/>
+
+<Compare title="WSL1 → WSL2：本文档最有启发性的一次转向">
+<Fragment slot="nt">
+
+**WSL1 证明了 NT 的多子系统架构 25 年后仍然可行。**
+
+- 未修改的 Linux 二进制直接跑在 NT 内核上
+- 部分场景（进程创建、跨 `/mnt/c` 的文件访问）甚至更快
+- 这是 Cutler 原始设计的一次胜利
+
+但覆盖率停在约 200/400 个 syscall，缺 `ptrace` 完整支持、
+部分 netlink、cgroup、`io_uring`。
+
+</Fragment>
+<Fragment slot="linux">
+
+**WSL2 承认了模仿 Linux ABI 的完整表面积不划算。**
+
+不只是 syscall 列表，还有：
+
+- `/proc` 与 `/sys` 的每一个字段
+- `inotify` 的精确语义
+- 大小写敏感、硬链接、`unlink` 打开文件
+- `fork` 的性能特征
+- cgroup、eBPF、命名空间
+
+于是微软选择**直接运行竞品内核**——并且自己维护那个内核的 fork
+（`microsoft/WSL2-Linux-Kernel`）并把改动上游。
+
+</Fragment>
+</Compare>
+
+<Verdict winner="linux" label="这印证了 Linux 的价值不在 syscall 列表">
+而在于**整套语义 + `/proc` + `/sys` + 生态假设的总和**。
+这也是「稳定契约在内核」这一选择的复利效应：三十年下来，
+契约的表面积大到无法被第三方完整复刻。
+</Verdict>
+
+### Linux 侧的对应机制
+
+```bash
+# binfmt_misc：让内核「执行」任意格式的二进制
+$ echo ':qemu-aarch64:M::\x7fELF\x02\x01\x01\x00...:/usr/bin/qemu-aarch64-static:F' \
+    > /proc/sys/fs/binfmt_misc/register
+$ ./arm64-binary          # ← 在 x86 机器上直接运行 ARM64 程序
+# 容器跨架构构建（docker buildx）就靠这个
+
+# personality：老程序兼容开关
+$ setarch --addr-no-randomize ./legacy-app
+```
+
+## Wine 与 WSL：一个漂亮的对称
+
+<Mermaid
+  title="契约位置决定了模仿的难度"
+  code={`
+flowchart LR
+  subgraph A["WSL1：在 NT 内核里实现 Linux ABI"]
+    A1["Linux 二进制"] --> A2["lxcore.sys<br/><b>内核层翻译</b>"] --> A3["NT 内核原语"]
+  end
+  subgraph B["Wine：在 Linux 用户态实现 Win32 API"]
+    B1["Windows 二进制"] --> B2["Wine 的 kernel32/user32<br/><b>用户层平级替换</b>"] --> B3["Linux syscall"]
+  end
+  A -.-> R1["❌ 已被 WSL2 取代<br/>钻到底层，表面积太大"]
+  B -.-> R2["✅ Proton / Steam Deck<br/>主流游戏平台"]
+  classDef fail fill:#fee2e2,stroke:#dc2626
+  classDef ok fill:#dcfce7,stroke:#16a34a
+  class R1 fail
+  class R2 ok
+`}
+/>
+
+<Verdict winner="tie" label="为什么 Wine 比 WSL1 更成功">
+Win32 的契约在**用户态 DLL** → 重实现 DLL 是「**平级替换**」，
+只要在同一层复刻函数行为即可。
+
+Linux 的契约在**内核** → 重实现 syscall 是「**钻到底层**」，
+必须连同 `/proc`、文件语义、内存行为一起复刻。
+
+**契约位置决定了模仿的难度。** 这是全书主线最有力的一个佐证。
+</Verdict>
+
+## vDSO 与快速路径
+
+| | Windows | Linux |
+|---|---|---|
+| 机制 | **KUSER_SHARED_DATA**（`0x7FFE0000`，只读映射到每个进程） | **vDSO**（内核映射的一小段 **完整 ELF 共享库**） |
+| 形式 | 一页只读**数据** | 有**代码**、有符号、可按 CPU 特性选实现 |
+| 覆盖 | `GetTickCount`、部分 `QueryPerformanceCounter` | `clock_gettime`、`gettimeofday`、`getcpu`、`time` |
+| 扩展性 | 只能加数据字段 | **可以加函数** |
+
+```c
+// Linux vDSO：ld.so 自动把 clock_gettime 解析到 vDSO 里的实现
+clock_gettime(CLOCK_MONOTONIC, &ts);   // 通常【不进内核】，直接读 vvar 页
+```
+
+## 用户态 ABI 的其他维度
+
+| 维度 | Windows | Linux |
+|---|---|---|
+| C 运行时 | 曾碎片化（msvcrt/msvcr80…140），Win10 起 **UCRT 是 OS 组件**且稳定 | glibc / musl / bionic 多套；glibc 用**符号版本化**保证兼容 |
+| 二进制格式 | PE/COFF | ELF |
+| 调用约定 (x64) | RCX/RDX/R8/R9 + **32 字节影子空间** + 统一 unwind 数据 | RDI/RSI/RDX/RCX/R8/R9 + **128 字节红区** + DWARF unwind |
+| 异常/展开 | **SEH，OS 级支持**：`.pdata`/`.xdata` 由 `RtlUnwind` 驱动，跨语言统一 | DWARF CFI + libgcc/libunwind，**纯用户态**，内核不参与 |
+| 调试符号 | PDB，**微软符号服务器全球可下** | DWARF；发行版 debuginfod |
+| 符号插入 | 无 `LD_PRELOAD` 等价物；需 IAT hook / Detours | **`LD_PRELOAD`** 是核心特性 |
+| 版本化符号 | 无（靠 DLL 名 + API Set） | **`symver`**：同一 `.so` 里共存 `memcpy@GLIBC_2.2.5` 与 `@GLIBC_2.14` |
+
+```bash title="Linux：符号版本化让 glibc 能永久兼容"
+$ objdump -T /lib/x86_64-linux-gnu/libc.so.6 | grep -w memcpy
+0000000000098c40 g DF .text  ... GLIBC_2.14  memcpy
+0000000000098c40 g DF .text  ... GLIBC_2.2.5 memcpy   # 老程序仍绑到老符号
+```
+
+```bash title="LD_PRELOAD：设计特性，不是漏洞"
+# 换一个 malloc 实现，无需重编译
+LD_PRELOAD=/usr/lib/libjemalloc.so ./myapp
+# 拦截任意 libc 函数做分析
+LD_PRELOAD=./trace_open.so ./myapp
+```
+
+<Verdict winner="nt" label="SEH 是 Windows 的真正优势">
+异常展开是 **OS 级、跨语言、跨模块统一**的，`__try/__except` 能捕获硬件异常
+（访问违例、除零），且**内核态用户态同一模型**。
+
+Linux 上 C++ 异常是纯用户态约定，段错误就是段错误——
+只能用信号处理器 + `siglongjmp` 这种脆弱手段，
+且无法在信号处理器里安全地做多少事（见[第 02 篇](/NTlinux/process-scheduling/#信号-vs-apc最难移植的一处)）。
+</Verdict>
+
+## 总结：为什么两者的选择都对
+
+| | Windows 的逻辑 | Linux 的逻辑 |
+|---|---|---|
+| 客户是谁 | 独立软件商 + 硬件厂商（**都发布二进制**） | 发行版 + 云厂商（**都能重新编译**） |
+| 稳定契约在哪 | 用户态 DLL（Win32）+ 内核 DDI | 内核 syscall |
+| 换来什么 | 二进制生态繁荣、30 年应用兼容、厂商可发驱动 | 内核可无限重构、驱动被迫开源进主线、无历史包袱 |
+| 代价 | 内核背负 WDM 等包袱，`win32k` 无法根除 | 树外驱动地狱、DKMS、Android 碎片化 |
+
+<Aside type="tip" title="下一篇">
+[09 · 虚拟化与容器](/NTlinux/virtualization/) ——
+为什么 Windows 容器镜像比 Linux 大 100 倍？答案在第 01 篇的「微内核痕迹」里。
+</Aside>

@@ -1,49 +1,52 @@
-# Windows NT 内核 vs Linux 内核：全方位对比
+# Windows NT 内核 vs Linux 内核
 
-对比对象：
+从架构哲学、进程调度、内存管理、I/O 与驱动、文件系统、同步并发、安全模型、
+系统调用 ABI、虚拟化容器、可观测性到工程实践的全方位对比。
 
-- **Windows NT 内核**：即 `ntoskrnl.exe` 及其执行体（Executive）子系统，涵盖 NT 3.1 (1993) 至 Windows 11 / Server 2025 的演进。
-- **Linux 内核**：`vmlinux`，涵盖 0.01 (1991) 至 6.x 主线。
+12 篇正文 + 术语速查表，配 Mermaid 架构图、地址空间图、IRQL 阶梯图与两侧的真实代码对照。
 
-两者都是**通用、抢占式、支持 SMP 与虚拟内存的宏内核**（NT 常被称为"混合内核"，见 [01](01-架构与设计哲学.md) 的辨析）。差异不在"微内核 vs 宏内核"这种教科书标签，而在**设计出发点、可扩展点的位置、兼容性承诺、以及工程组织方式**。
+## 本地阅读
 
-## 文档索引
+```bash
+npm install
+npm run dev          # → http://localhost:4321/NTlinux
+```
 
-| 文件 | 主题 |
+## 构建静态站点
+
+```bash
+npm run build        # 产物在 dist/
+npm run preview
+```
+
+## 目录
+
+| | 主题 |
 |---|---|
-| [01-架构与设计哲学.md](01-架构与设计哲学.md) | 起源、分层结构、宏内核/混合内核之争、对象管理器 |
-| [02-进程线程与调度.md](02-进程线程与调度.md) | 进程/线程模型、调度器算法、优先级、实时性 |
-| [03-内存管理.md](03-内存管理.md) | 地址空间布局、分页、工作集 vs 页回收、内存压缩 |
-| [04-IO模型与驱动.md](04-IO模型与驱动.md) | IRP vs 直接调用、分层驱动栈、异步 IO、驱动 ABI |
-| [05-文件系统.md](05-文件系统.md) | NTFS/ReFS vs ext4/XFS/Btrfs、VFS 抽象、路径语义 |
-| [06-同步与并发.md](06-同步与并发.md) | IRQL vs 抢占计数、自旋锁、RCU、无锁机制 |
-| [07-安全模型.md](07-安全模型.md) | ACL/SID/Token vs UID/权能/LSM、缓解措施、代码签名 |
-| [08-系统调用与ABI.md](08-系统调用与ABI.md) | 稳定内核 ABI vs 稳定用户 ABI、子系统、Win32 与 syscall |
-| [09-虚拟化与容器.md](09-虚拟化与容器.md) | Hyper-V/VBS vs KVM、容器 vs Job/Silo、WSL |
-| [10-可观测性与调试.md](10-可观测性与调试.md) | ETW/WPP/WinDbg vs ftrace/perf/eBPF/kgdb |
-| [11-工程与生态.md](11-工程与生态.md) | 开发流程、许可、代码规模、发布节奏、硬件支持 |
-| [12-速查表.md](12-速查表.md) | 术语对照表 + 一页纸总结 |
+| 01 | 架构与设计哲学 —— 起源基因、分层结构、「混合内核」辨析、对象管理器 |
+| 02 | 进程、线程与调度 —— `EPROCESS` vs `task_struct`、EEVDF、抢占模型、APC vs 信号 |
+| 03 | 内存管理 —— 工作集 vs 全局 LRU、严格提交 vs overcommit、页缓存、NUMA |
+| 04 | I/O 模型与驱动 —— IRP 分层栈 vs 函数指针表、稳定 DDI 之争、IOCP vs io_uring |
+| 05 | 文件系统 —— IFS vs VFS、minifilter、NTFS/ext4/XFS/Btrfs、路径语义 |
+| 06 | 同步与并发 —— IRQL 数轴 vs 正交标志、RCU、lockdep、内存模型 |
+| 07 | 安全模型 —— Token/ACL vs cred/LSM、沙箱、VBS/HVCI vs seccomp |
+| 08 | 系统调用与 ABI —— 稳定契约的位置、「不破坏用户态」、WSL 与 Wine 的对称 |
+| 09 | 虚拟化与容器 —— Hyper-V/VTL vs KVM、为什么 Windows 容器重 100 倍 |
+| 10 | 可观测性与调试 —— ETW vs eBPF、WinDbg vs KASAN/syzkaller、实战排障 |
+| 11 | 工程与生态 —— 补丁流程、发布节奏、GPLv2、SDV vs Coccinelle |
+| 12 | 术语速查表 —— 200+ 条对照、优势速判、十条核心洞察 |
 
-## 一分钟总览
+## 一条主线
 
-| 维度 | Windows NT | Linux |
-|---|---|---|
-| 首次发布 | 1993（NT 3.1） | 1991（0.01） |
-| 主设计者 | Dave Cutler（来自 DEC VMS/RSX 团队） | Linus Torvalds（受 MINIX/UNIX 启发） |
-| 结构 | 分层执行体 + 微内核式内核层 + HAL；"混合内核" | 模块化宏内核 |
-| 核心抽象 | **对象**（统一命名、引用计数、ACL） | **文件描述符** + 多套自成体系的 API |
-| 内核 ABI | **相对稳定**（WDM/KMDF 驱动可跨版本） | **刻意不稳定**（每次编译都可能变） |
-| 用户 ABI | Win32 稳定，原生 `Nt*` 系统调用不保证 | **syscall 层近乎永久稳定**（"不破坏用户态"） |
-| 调度 | 32 级优先级、抢占、优先级提升 | CFS→**EEVDF**（6.6+）、nice/权重、多调度类 |
-| 中断/同步基石 | **IRQL** 分层（软件强制的中断优先级） | 抢占计数 + 硬/软中断上下文 + RCU |
-| 安全模型 | Token/SID/DACL/SACL，细粒度 ACE | UID/GID + 权能 + LSM（SELinux/AppArmor） |
-| 驱动模型 | IRP 分层栈、WDM/KMDF/UMDF | 直接函数调用 + 总线/驱动模型 + `struct *_ops` |
-| 源码可得性 | 闭源（有 WDK/符号/部分泄露与共享源计划） | GPLv2，完全公开 |
-| 代码规模 | 未公开，估计 4000 万行+（含全 OS） | ~4000 万行（v6.x，含全部驱动） |
+**稳定契约放在哪一层**——NT 放在用户态 DLL 与内核 DDI，Linux 放在 syscall。
+这一个选择推导出了两者在演进速度、驱动生态、重构自由度上的几乎全部差异。
 
-## 阅读建议
+## 技术栈
 
-- 想理解**为什么两者做不同选择** → 先看 01。
-- 做驱动/内核开发 → 04 + 06 + 08。
-- 做性能调优/排障 → 02 + 03 + 10。
-- 做安全 → 07 + 09。
+[Astro](https://astro.build) + [Starlight](https://starlight.astro.build)，
+Mermaid 客户端渲染（主题自适应），自定义对比 / 地址空间 / 分层 / 时间线组件。
+
+## 说明
+
+文中的代码规模、市场份额等数字为公开估计值，Windows 侧的非公开数据均已标注「估计」。
+内核特性的时间点以主线合入版本为准。

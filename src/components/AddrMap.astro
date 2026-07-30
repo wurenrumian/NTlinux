@@ -1,0 +1,42 @@
+---
+/**
+ * 虚拟地址空间示意图（从高地址到低地址纵向排列）。
+ * <AddrMap title="x86-64 Linux" rows={[{addr:'0xFFFF...', label:'内核', tone:'kernel'}]} />
+ */
+export interface Row {
+  addr?: string;
+  label: string;
+  note?: string;
+  /** kernel | user | gap | hole */
+  tone?: 'kernel' | 'user' | 'gap' | 'hole';
+  /** 相对高度权重，默认 1 */
+  span?: number;
+}
+interface Props {
+  title: string;
+  rows: Row[];
+  /** nt | linux —— 决定强调色 */
+  side?: 'nt' | 'linux';
+}
+const { title, rows, side = 'nt' } = Astro.props;
+---
+
+<figure class:list={['addrmap', `am-${side}`]}>
+  <figcaption class="addrmap-title">{title}</figcaption>
+  <div class="addrmap-body">
+    {
+      rows.map((r) => (
+        <div
+          class:list={['am-row', `am-${r.tone ?? 'user'}`]}
+          style={`--span:${r.span ?? 1}`}
+        >
+          <code class="am-addr">{r.addr ?? ''}</code>
+          <div class="am-text">
+            <span class="am-label">{r.label}</span>
+            {r.note && <span class="am-note">{r.note}</span>}
+          </div>
+        </div>
+      ))
+    }
+  </div>
+</figure>

@@ -1,0 +1,23 @@
+---
+/**
+ * 结论条：标明某个维度上哪一方更强，以及一句话理由。
+ * <Verdict winner="nt">IRP 分层让第三方能在任意位置插入过滤驱动。</Verdict>
+ */
+interface Props {
+  /** nt | linux | tie —— tie 表示各有取舍 */
+  winner: 'nt' | 'linux' | 'tie';
+  /** 覆盖标签文字 */
+  label?: string;
+}
+const { winner, label } = Astro.props;
+const preset = {
+  nt: { text: 'Windows NT 更强', cls: 'v-nt' },
+  linux: { text: 'Linux 更强', cls: 'v-linux' },
+  tie: { text: '各有取舍', cls: 'v-tie' },
+}[winner];
+---
+
+<div class:list={['verdict', preset.cls]}>
+  <span class="verdict-tag">{label ?? preset.text}</span>
+  <div class="verdict-body"><slot /></div>
+</div>

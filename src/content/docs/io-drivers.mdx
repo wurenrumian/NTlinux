@@ -1,0 +1,496 @@
+---
+title: 04 · I/O 模型与驱动
+description: IRP 分层栈 vs 函数指针表、WDM/KMDF、稳定 DDI 之争、中断处理、IOCP vs io_uring
+sidebar:
+  order: 4
+---
+
+import Mermaid from '../../components/Mermaid.astro';
+import Compare from '../../components/Compare.astro';
+import Verdict from '../../components/Verdict.astro';
+import Timeline from '../../components/Timeline.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+这是两者**架构差异最大**的领域。NT 有一套形式化的、包裹式的 I/O 框架；
+Linux 用直白的函数指针表。
+
+## 核心抽象：IRP vs 函数调用
+
+### Windows：一切 I/O 是一个 IRP 在驱动栈中流动
+
+<Mermaid
+  title="IRP 沿设备栈向下传递，完成时沿完成例程反向回溯——每一层都能观察和改写"
+  code={`
+flowchart TB
+  APP["应用 ReadFile()"] --> NTDLL["ntdll: NtReadFile → syscall"]
+  NTDLL --> IOM["<b>I/O 管理器</b><br/>分配 IRP<br/>MajorFunction = IRP_MJ_READ"]
+  IOM --> F1["过滤驱动<br/><i>杀毒 / 加密 / 备份</i>"]
+  F1 --> FS["文件系统 ntfs.sys<br/><i>可拆成多个新 IRP 下发</i>"]
+  FS --> VOL["卷管理 volmgr / volsnap"]
+  VOL --> PART["分区管理 partmgr"]
+  PART --> DISK["磁盘类驱动 disk.sys"]
+  DISK --> PORT["端口驱动 storport / stornvme"]
+  PORT --> BUS["总线驱动 pci.sys"]
+  BUS --> HW[("硬件")]
+  HW -.完成.-> C1["IoCompleteRequest"]
+  C1 -.完成例程.-> PORT
+  C1 -.-> DISK
+  C1 -.-> FS
+  C1 -.-> F1
+  C1 -.-> DONE["APC 或 IOCP 通知<br/>唤醒等待者"]
+  classDef mgr fill:#4f46e5,stroke:#3730a3,color:#fff
+  classDef flt fill:#fef3c7,stroke:#d97706,stroke-width:2px
+  classDef drv fill:#eef2ff,stroke:#6366f1
+  class IOM mgr
+  class F1 flt
+  class FS,VOL,PART,DISK,PORT,BUS drv
+`}
+/>
+
+IRP 是一个**自描述的数据包**：
+
+```c title="IRP 结构（简化）"
+typedef struct _IRP {
+    PMDL              MdlAddress;     // 直接 I/O 的物理页描述
+    ULONG             Flags;
+    union { PVOID SystemBuffer; } AssociatedIrp;   // 缓冲 I/O
+    IO_STATUS_BLOCK   IoStatus;       // 结果：Status + Information
+    KPROCESSOR_MODE   RequestorMode;  // ★ UserMode / KernelMode —— 决定是否校验参数
+    BOOLEAN           Cancel;
+    PDRIVER_CANCEL    CancelRoutine;  // ★ 架构级的取消支持
+    /* 尾部是每层驱动一个的 IO_STACK_LOCATION 数组 */
+} IRP, *PIRP;
+```
+
+```c title="一个驱动的分发例程：拿到 IRP，决定同步完成还是异步 pending"
+NTSTATUS MyDispatchRead(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(irp);
+    ULONG len = sl->Parameters.Read.Length;
+
+    if (CanCompleteNow(len)) {
+        irp->IoStatus.Status      = STATUS_SUCCESS;
+        irp->IoStatus.Information = len;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    // 异步是默认能力：排队、标记 pending、稍后由 DPC 完成
+    IoMarkIrpPending(irp);
+    IoCsqInsertIrp(&g_csq, irp, NULL);   // 队列自带取消安全
+    return STATUS_PENDING;
+}
+```
+
+### Linux：函数指针表的直接调用
+
+<Mermaid
+  title="Linux 的读路径：一串直接函数调用，没有统一的请求对象"
+  code={`
+flowchart TB
+  APP["应用 read()"] --> SYS["sys_read → vfs_read"]
+  SYS --> FOP["<b>file->f_op->read_iter()</b><br/><i>struct file_operations</i>"]
+  FOP --> FS["ext4_file_read_iter"]
+  FS --> PC{"page cache<br/>命中?"}
+  PC -->|是| RET["拷回用户态，返回"]
+  PC -->|否| IOMAP["iomap / mpage"]
+  IOMAP --> BIO["<b>submit_bio()</b><br/><i>struct bio</i>"]
+  BIO --> BLK["块层 blk-mq<br/>每 CPU 软队列 → 硬件队列"]
+  BLK --> SCHED["I/O 调度器<br/>mq-deadline / bfq / kyber / none"]
+  SCHED --> DRV["驱动 queue_rq()<br/>nvme / scsi"]
+  DRV --> HW[("硬件")]
+  HW -.中断.-> CMP["blk_mq_complete_request<br/>→ bio_endio → 唤醒"]
+  classDef ops fill:#fef3c7,stroke:#b45309,stroke-width:2px
+  classDef blk fill:#fffbeb,stroke:#d97706
+  class FOP ops
+  class BIO,BLK,SCHED blk
+`}
+/>
+
+```c title="Linux：每个子系统一套自己的 ops 表"
+static const struct file_operations my_fops = {
+    .owner          = THIS_MODULE,
+    .open           = my_open,
+    .release        = my_release,
+    .read_iter      = my_read_iter,
+    .write_iter     = my_write_iter,
+    .unlocked_ioctl = my_ioctl,
+    .mmap           = my_mmap,
+    .poll           = my_poll,
+};
+
+// 块设备是另一套
+static const struct block_device_operations my_bops = {
+    .owner   = THIS_MODULE,
+    .open    = my_blk_open,
+    .release = my_blk_release,
+    .ioctl   = my_blk_ioctl,
+};
+
+// 网络设备又是另一套
+static const struct net_device_ops my_netdev_ops = {
+    .ndo_open       = my_net_open,
+    .ndo_stop       = my_net_stop,
+    .ndo_start_xmit = my_net_xmit,
+};
+```
+
+**没有跨类型的统一请求包**：`bio` 只用于块层，`sk_buff` 只用于网络，
+字符设备干脆没有请求对象（直接同步调用）。
+
+### 对比
+
+| 维度 | NT (IRP) | Linux |
+|---|---|---|
+| 统一性 | **高**：一个模型覆盖所有设备类型 | 低：每个子系统一套 |
+| 分层 / 过滤 | **架构原生支持**，第三方随意插层 | 需子系统专门支持（stacked bdev、netfilter、FUSE、overlayfs、Device Mapper） |
+| 异步 | **默认** | 块层原生异步；VFS 传统同步，异步靠 AIO / io_uring 补 |
+| 取消 | **架构原生**（每层 cancel routine） | 弱（`bio` 无通用取消；io_uring 有 `ASYNC_CANCEL`） |
+| 路径开销 | IRP 分配 + 每层栈位置 + 完成例程回溯，**路径长** | 直接函数调用，**路径短** |
+| 学习曲线 | 陡（IRQL、IRP 生命周期、完成例程规则） | 平缓（就是函数调用） |
+| 调试 | `!irp` 一条命令看全栈状态 | 需拼 ftrace / bpftrace |
+
+<Verdict winner="tie">
+IRP 模型的开销在 HDD 时代无关紧要，但**在 NVMe 时代变得可观**。
+
+微软的回应是 StorNVMe 直连、Storage Port 优化、`NtCreateFile` 快路径；
+Linux 的回应是 **blk-mq**（2013）+ **polled I/O** + **io_uring**，路径更短。
+目前在纯存储 IOPS 上 Linux 通常有优势。
+</Verdict>
+
+## 驱动模型演进
+
+<Tabs>
+<TabItem label="Windows">
+
+<Timeline
+  side="nt"
+  items={[
+    { year: '1993', title: 'NT 4 驱动', body: '手写 IRP 分发，无 PnP、无电源管理。' },
+    { year: '1998', title: 'WDM (Windows Driver Model)', body: '加入 PnP、电源、WMI。', bad: '正确处理 PnP/Power IRP 状态机极难，是无数 bug 的来源。' },
+    { year: '2005', title: 'KMDF', body: '框架接管 PnP / Power / IRP 队列 / 取消 / 同步，驱动只写回调。质量与开发效率大幅提升。', highlight: true },
+    { year: '2005', title: 'UMDF', body: '驱动跑在用户态进程 WUDFHost.exe，崩溃不蓝屏。适合 USB / HID / 打印 / 传感器。', highlight: true },
+    { year: '2015', title: 'DCH / Windows Driver', body: '声明式、组件化，硬件支持应用（HSA）分离，可从商店分发。' },
+  ]}
+/>
+
+```c title="KMDF：框架替你处理 PnP、电源、取消、同步"
+NTSTATUS EvtDeviceAdd(WDFDRIVER drv, PWDFDEVICE_INIT init)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = EvtPrepareHardware;
+    pnp.EvtDeviceD0Entry         = EvtD0Entry;
+    WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
+
+    WDFDEVICE dev;
+    NTSTATUS s = WdfDeviceCreate(&init, WDF_NO_OBJECT_ATTRIBUTES, &dev);
+    if (!NT_SUCCESS(s)) return s;
+
+    // 队列自动处理取消、电源感知的暂停/恢复、并发控制
+    WDF_IO_QUEUE_CONFIG cfg;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchParallel);
+    cfg.EvtIoRead = EvtIoRead;
+    return WdfIoQueueCreate(dev, &cfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+}
+```
+
+</TabItem>
+<TabItem label="Linux">
+
+```c title="Linux：probe/remove + devres 托管资源"
+static int my_probe(struct platform_device *pdev)
+{
+    struct my_dev *d;
+
+    // devm_* 分配的资源在 probe 失败或 remove 时【自动释放】
+    d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
+    if (!d)
+        return -ENOMEM;
+
+    d->base = devm_platform_ioremap_resource(pdev, 0);
+    if (IS_ERR(d->base))
+        return PTR_ERR(d->base);          // ← 不需要 goto err_free
+
+    d->clk = devm_clk_get_enabled(&pdev->dev, NULL);
+    if (IS_ERR(d->clk))
+        return PTR_ERR(d->clk);           // ← 也不需要
+
+    d->irq = platform_get_irq(pdev, 0);
+    return devm_request_irq(&pdev->dev, d->irq, my_isr, 0, "my", d);
+}
+
+static const struct of_device_id my_of_match[] = {
+    { .compatible = "vendor,my-device" },
+    { }
+};
+MODULE_DEVICE_TABLE(of, my_of_match);
+
+static struct platform_driver my_driver = {
+    .probe  = my_probe,
+    .driver = { .name = "my", .of_match_table = my_of_match },
+};
+module_platform_driver(my_driver);
+```
+
+**统一设备模型**（2.5 起）：`struct device` / `bus_type` / `device_driver` / `class`
+构成 sysfs 的树。总线枚举设备 → 匹配 driver（`id_table` / OF match / ACPI match）→ 调 `probe()`。
+
+</TabItem>
+</Tabs>
+
+<Verdict winner="tie">
+**devres 与 KMDF 解决同一个问题**——资源生命周期与错误路径——手段不同：
+Linux 用托管分配器（`devm_*`），Windows 用框架对象层次（父对象销毁时级联销毁子对象）。
+两者都极大减少了泄漏类 bug。
+</Verdict>
+
+## 驱动 ABI：最尖锐的差异
+
+<Compare>
+<Fragment slot="nt">
+
+**稳定的内核 DDI。**
+
+- 为 Windows 10 编译的 KMDF 驱动，**通常能在 Windows 11 上直接加载运行**。
+- WDF 通过**版本化的框架**实现（KMDF 1.9 / 1.11 / 1.33…）：驱动声明所需版本，
+  系统提供对应行为。
+- 结构体扩展靠 `Size` 字段 + 版本号，而非重排字段。
+
+```c
+// 每个结构体都带 Size，框架据此判断调用者用的哪个版本
+WDF_OBJECT_ATTRIBUTES attr;
+WDF_OBJECT_ATTRIBUTES_INIT(&attr);   // 宏内部：attr.Size = sizeof(attr)
+```
+
+**结果：厂商可以发布二进制驱动**——这是 Windows 硬件生态的基石。
+
+</Fragment>
+<Fragment slot="linux">
+
+**刻意不稳定的内核 ABI。**
+
+内核明确文档化（`Documentation/process/stable-api-nonsense.rst`）：
+**没有稳定的内核内 API/ABI，且这是有意的。**
+
+```bash
+# modversions / vermagic 会拒绝加载不匹配的模块
+$ insmod foo.ko
+insmod: ERROR: could not insert module foo.ko: Invalid module format
+$ dmesg | tail -1
+foo: version magic '6.8.0 SMP mod_unload' should be '6.11.0 SMP mod_unload'
+
+# 每个导出符号带 CRC，签名变了 CRC 就变
+$ grep vfs_read /proc/kallsyms /boot/System.map-$(uname -r)
+```
+
+理由：
+1. 允许自由重构，不被历史接口绑架
+2. **迫使驱动进入主线树**，从而被统一维护、随重构一起更新
+3. 避免二进制专有模块
+
+</Fragment>
+</Compare>
+
+<Aside type="caution" title="当 Linux 进入 Windows 的场景">
+树外驱动的代价是真实的：NVIDIA、ZFS、各种厂商驱动必须为每个内核版本重编译，
+**DKMS** 应运而生；发行版内核维护巨大的 backport 补丁集。
+
+于是**缓解方案不断被重新发明**：
+- **RHEL 的 kABI 白名单** —— 企业发行版内部的有限稳定性
+- **Android 的 GKI + KMI** —— Google 为解决碎片化，冻结一个 LTS 版本内的模块接口
+
+后者本质上就是一个 **Linux 版的稳定驱动 ABI**。这反过来证明：
+稳定 ABI 是**场景需求**而非设计失误。
+</Aside>
+
+## 中断处理
+
+<Compare>
+<Fragment slot="nt">
+
+**IRQL + ISR / DPC 两级**
+
+```
+硬件中断
+  ↓ 提升 IRQL 到设备 IRQL (DIRQL)
+ISR ── 必须极短：确认硬件 + 排队 DPC
+  ↓ 降到 DISPATCH_LEVEL
+DPC ── 不能阻塞、不能碰分页内存、
+       不能等待可分发对象
+  ↓ 降到 PASSIVE_LEVEL
+Work Item ── 在系统线程中执行，可阻塞
+```
+
+```c
+BOOLEAN MyIsr(PKINTERRUPT intr, PVOID ctx) {
+    if (!DeviceRaisedInterrupt(ctx)) return FALSE;
+    AckHardware(ctx);
+    KeInsertQueueDpc(&g_dpc, NULL, NULL);   // 延后处理
+    return TRUE;
+}
+```
+
+</Fragment>
+<Fragment slot="linux">
+
+**硬中断 + 三选一的下半部**
+
+```
+硬件中断
+  ↓ 本 CPU 该中断线关闭
+irq_handler ── 硬中断上下文，不能睡眠
+  ↓ 下半部三选一
+softirq   ── 固定 10 种，ksoftirqd 或中断返回路径
+tasklet   ── 建在 softirq 上（已被劝退）
+workqueue ── 内核线程上下文，【可以睡眠】
+```
+
+```c
+static irqreturn_t my_isr(int irq, void *dev)
+{
+    struct my_dev *d = dev;
+    if (!(readl(d->base + STATUS) & IRQ_PENDING))
+        return IRQ_NONE;
+    writel(IRQ_ACK, d->base + STATUS);
+    schedule_work(&d->work);       // 延后到可睡眠上下文
+    return IRQ_HANDLED;
+}
+
+// 或者干脆线程化 —— PREEMPT_RT 下这是默认
+devm_request_threaded_irq(dev, irq,
+        my_quick_check,   /* 硬中断上下文，快速判断 */
+        my_threaded_fn,   /* 内核线程，可睡眠 */
+        IRQF_ONESHOT, "my", d);
+```
+
+</Fragment>
+</Compare>
+
+| | NT | Linux |
+|---|---|---|
+| 优先级模型 | **IRQL 统一分层**：中断、DPC、APC、线程在一条数轴上 | 分立概念：硬中断 / 软中断 / 进程上下文 + `preempt_count` |
+| 中断线程化 | 无（部分驱动自建线程） | `request_threaded_irq`；**`PREEMPT_RT` 下全局强制** |
+| 中断亲和性 | MSI-X 每向量绑核，`KeSetTargetProcessorDpcEx` | `/proc/irq/N/smp_affinity` + irqbalance |
+| 中断合并 / 轮询 | NDIS 的 RSC / RSS | **NAPI**（高负载时从中断切轮询，网络吞吐关键） |
+
+<Aside type="note" title="IRQL 的价值">
+IRQL 把「中断优先级」和「内核同步」统一到一个模型：提升 IRQL **既屏蔽中断也阻止调度**，
+一个概念解决两件事。
+
+Linux 需要分别用 `local_irq_disable()`、`preempt_disable()`、`local_bh_disable()`——
+更灵活（可以只关其中一个）也更容易用错。详见[第 06 篇](/NTlinux/concurrency/)。
+</Aside>
+
+## 异步 I/O 演进：少有的 Windows 先行 25 年
+
+<Compare>
+<Fragment slot="nt">
+
+<Timeline
+  side="nt"
+  items={[
+    { year: '1993', title: 'Overlapped I/O', body: 'ReadFile 带 OVERLAPPED，立即返回，完成时用事件 / APC 通知。' },
+    { year: '1994', title: 'IOCP（I/O 完成端口）', body: '完成通知队列 + 内核感知的线程并发度控制。内核在有线程阻塞时自动放行更多线程，维持活跃线程数 ≈ CPU 数。', highlight: true },
+    { year: '2012', title: 'RIO（Registered I/O）', body: '预注册缓冲区与完成队列的低延迟网络 API。' },
+  ]}
+/>
+
+```c
+// IOCP：一个循环处理所有完成
+for (;;) {
+    OVERLAPPED *ovl; DWORD bytes; ULONG_PTR key;
+    GetQueuedCompletionStatus(iocp, &bytes, &key, &ovl, INFINITE);
+    handle_completion((conn_t*)key, ovl, bytes);
+}
+```
+
+</Fragment>
+<Fragment slot="linux">
+
+<Timeline
+  side="linux"
+  items={[
+    { year: '1990s', title: 'select / poll', body: '', bad: 'O(n)，每次传全量 fd 集合。' },
+    { year: '2002', title: 'epoll', body: 'O(1) 就绪通知。', bad: '只是【就绪】(readiness) 不是【完成】——仍需再调 read()。对普通文件无效（永远「就绪」）。' },
+    { year: '2003', title: 'AIO (io_submit)', body: '', bad: '只对 O_DIRECT 真异步，缓冲 I/O 退化为同步。API 难用，被广泛嫌弃。' },
+    { year: '2019', title: 'io_uring', body: '提交队列 + 完成队列的共享内存环，一次 syscall 提交多个操作，SQPOLL 下甚至零 syscall。100+ opcode：文件、网络、openat、statx、splice…', highlight: true },
+  ]}
+/>
+
+```c
+// io_uring：把操作塞进环，一次提交一批
+struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+io_uring_prep_read(sqe, fd, buf, len, offset);
+io_uring_sqe_set_data(sqe, conn);
+io_uring_submit(&ring);           // SQPOLL 模式下连这行都能省
+
+struct io_uring_cqe *cqe;
+io_uring_wait_cqe(&ring, &cqe);
+handle_completion(io_uring_cqe_get_data(cqe), cqe->res);
+io_uring_cqe_seen(&ring, cqe);
+```
+
+</Fragment>
+</Compare>
+
+<Verdict winner="tie" label="Windows 先行 25 年，Linux 后来居上">
+**IOCP（1994）在设计上非常超前**——完成式通知 + 内核感知的并发度控制，
+领先业界十余年，是 Windows 高性能服务器的基石。
+
+**io_uring（2019）在此基础上更进一步**：共享内存环消除了大部分 syscall 开销，
+且是**通用的**——文件、socket、`openat`、`statx`、`madvise` 都能异步提交。
+
+代价：io_uring 绕过了传统 syscall 路径与部分审计 / seccomp 检查，出现大量 CVE，
+Google 一度在 ChromeOS / Android 上禁用它。
+</Verdict>
+
+## 网络栈
+
+| | NT | Linux |
+|---|---|---|
+| 驱动接口 | **NDIS**：miniport / protocol / filter 三种角色，分层清晰 | `struct net_device` + `netdev_ops`，无正式的「协议驱动」分层 |
+| 过滤 / 包处理 | NDIS filter、**WFP**（防火墙 / NAT / IPsec 的统一框架） | **netfilter / nftables**、**tc + eBPF**、**XDP**（网卡驱动层，极低延迟） |
+| 套接字 | Winsock → AFD.sys → TCPIP.sys；**不是 fd** | socket **就是 fd**，统一走 VFS |
+| 可编程性 | 有限（WFP callout 驱动，需内核驱动 + 签名） | **极强**：eBPF 挂 XDP / TC / socket / cgroup，无需内核模块，运行时加载 |
+| 零拷贝 | TransmitFile、RIO、RSC/RSS、RDMA (SMB Direct) | `sendfile` / `splice`、**AF_XDP**、`MSG_ZEROCOPY`、io_uring zc-send、RDMA verbs |
+| 内核旁路 | 少（需专有驱动） | **DPDK / AF_XDP / SPDK** 生态成熟 |
+
+```c title="XDP：在网卡驱动层就丢包，比 iptables 快一个数量级"
+SEC("xdp")
+int drop_udp_port_1234(struct xdp_md *ctx)
+{
+    void *data = (void *)(long)ctx->data;
+    void *end  = (void *)(long)ctx->data_end;
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > end) return XDP_PASS;
+    if (eth->h_proto != bpf_htons(ETH_P_IP)) return XDP_PASS;
+
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > end) return XDP_PASS;
+    if (ip->protocol != IPPROTO_UDP) return XDP_PASS;
+
+    struct udphdr *udp = (void *)ip + ip->ihl * 4;
+    if ((void *)(udp + 1) > end) return XDP_PASS;
+
+    return udp->dest == bpf_htons(1234) ? XDP_DROP : XDP_PASS;
+}
+char _license[] SEC("license") = "GPL";
+```
+
+<Verdict winner="linux" label="eBPF 是 Linux 相对 NT 最大的结构性优势">
+它把「内核可编程性」的成本从**「写内核模块 + 承担 ABI 风险 + 可能崩溃」**
+降到**「加载一段被验证器证明安全的字节码」**。
+
+网络（Cilium）、安全（Falco、Tetragon）、观测（bpftrace）、调度（sched_ext）
+全部重建在其上。
+
+微软有 **eBPF for Windows**（开源项目，移植了 PREVAIL 验证器 + uBPF 运行时），
+但内核钩子覆盖和生态成熟度差距很大。
+</Verdict>
+
+<Aside type="tip" title="下一篇">
+[05 · 文件系统](/NTlinux/filesystem/) —— VFS 的强抽象 vs IFS 的自由，
+以及「打开的文件能不能删除」这个最深的行为差异。
+</Aside>
