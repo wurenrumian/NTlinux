@@ -38,9 +38,9 @@ flowchart TB
   C1 -.-> FS
   C1 -.-> F1
   C1 -.-> DONE["APC 或 IOCP 通知<br/>唤醒等待者"]
-  classDef mgr fill:#4f46e5,stroke:#3730a3,color:#fff
-  classDef flt fill:#fef3c7,stroke:#d97706,stroke-width:2px
-  classDef drv fill:#eef2ff,stroke:#6366f1
+  classDef mgr fill:#c7d2fe,stroke:#4f46e5,color:#1e1b4b,stroke-width:3px
+  classDef flt fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#451a03
+  classDef drv fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
   class IOM mgr
   class F1 flt
   class FS,VOL,PART,DISK,PORT,BUS drv
@@ -100,8 +100,8 @@ flowchart TB
   SCHED --> DRV["驱动 queue_rq()<br/>nvme / scsi"]
   DRV --> HW[("硬件")]
   HW -.中断.-> CMP["blk_mq_complete_request<br/>→ bio_endio → 唤醒"]
-  classDef ops fill:#fef3c7,stroke:#b45309,stroke-width:2px
-  classDef blk fill:#fffbeb,stroke:#d97706
+  classDef ops fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#451a03
+  classDef blk fill:#fffbeb,stroke:#d97706,color:#451a03
   class FOP ops
   class BIO,BLK,SCHED blk
 `}

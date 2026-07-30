@@ -44,7 +44,7 @@ flowchart TB
 
 ### 系统调用号不稳定，而且是故意的
 
-```nasm
+```asm
 ; Windows 7 x64
 NtCreateFile:  mov r10, rcx | mov eax, 52h | syscall
 ; Windows 10 21H2
@@ -110,7 +110,7 @@ flowchart TB
   D --> E["<b>sys_call_table[257]</b><br/>号一旦分配，永不改变、永不复用"]
   E --> F["__x64_sys_openat<br/><i>内部实现可随时重构</i>"]
   classDef stable fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-  classDef fluid fill:#fef3c7,stroke:#d97706,stroke-dasharray:4 3
+  classDef fluid fill:#fef3c7,stroke:#d97706,stroke-dasharray:4 3,color:#451a03
   class C,E stable
   class B,F fluid
 `}
@@ -204,7 +204,7 @@ flowchart TB
   ELF -->|"所有 syscall 被路由到此<br/>而非 SSDT"| PICO
   PICO --> IMPL
   IMPL --> NT
-  classDef pico fill:#fef3c7,stroke:#d97706,stroke-width:2px
+  classDef pico fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#451a03
   class PICO,IMPL pico
 `}
 />
@@ -273,8 +273,8 @@ flowchart LR
   end
   A -.-> R1["❌ 已被 WSL2 取代<br/>钻到底层，表面积太大"]
   B -.-> R2["✅ Proton / Steam Deck<br/>主流游戏平台"]
-  classDef fail fill:#fee2e2,stroke:#dc2626
-  classDef ok fill:#dcfce7,stroke:#16a34a
+  classDef fail fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+  classDef ok fill:#dcfce7,stroke:#16a34a,color:#14532d
   class R1 fail
   class R2 ok
 `}

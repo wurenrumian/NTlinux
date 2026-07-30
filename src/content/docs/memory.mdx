@@ -201,8 +201,8 @@ flowchart TB
   KS["kswapd<br/><i>后台，水位线触发</i>"] -.-> REC
   DR["direct reclaim<br/><i>前台，分配失败时同步回收</i>"] -.-> REC
   DR -.->|回收不出来| OOM["<b>OOM Killer</b><br/>按 oom_score 杀进程"]
-  classDef bad fill:#fee2e2,stroke:#dc2626,stroke-width:2px
-  classDef warn fill:#fef3c7,stroke:#d97706
+  classDef bad fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#7f1d1d
+  classDef warn fill:#fef3c7,stroke:#d97706,color:#451a03
   class OOM bad
   class DR warn
 `}
@@ -303,7 +303,7 @@ flowchart TB
   D --> E["回调 Ntfs 的<br/>paging I/O 路径"]
   E --> F["磁盘"]
   E -.形成递归.-> B
-  classDef warn fill:#fef3c7,stroke:#d97706,stroke-width:2px
+  classDef warn fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#451a03
   class E warn
 `} />
 

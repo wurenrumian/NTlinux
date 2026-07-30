@@ -61,8 +61,8 @@ flowchart LR
   I --> SB["<b>super_block</b><br/>s_op →"]
   SB --> FS["ext4 / xfs / btrfs<br/><i>只需实现回调</i>"]
   AS --> PC[("page cache")]
-  classDef vfs fill:#fffbeb,stroke:#d97706,stroke-width:2px
-  classDef impl fill:#fef3c7,stroke:#b45309
+  classDef vfs fill:#fffbeb,stroke:#d97706,stroke-width:2px,color:#451a03
+  classDef impl fill:#fef3c7,stroke:#b45309,color:#451a03
   class F,D,I,AS,SB vfs
   class FS impl
 `}
@@ -112,8 +112,8 @@ flowchart TB
   A5 --> A6["altitude 40000<br/><b>虚拟化 (OneDrive 按需文件)</b>"]
   A6 --> FS["ntfs.sys"]
   FS --> DISK[("卷")]
-  classDef fm fill:#4f46e5,stroke:#3730a3,color:#fff
-  classDef flt fill:#eef2ff,stroke:#6366f1
+  classDef fm fill:#c7d2fe,stroke:#4f46e5,color:#1e1b4b,stroke-width:3px
+  classDef flt fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
   class FM fm
   class A1,A2,A3,A4,A5,A6 flt
 `}

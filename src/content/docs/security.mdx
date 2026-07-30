@@ -111,8 +111,8 @@ flowchart TB
   H -->|是| I["<b>授予</b><br/>把 GrantedAccess 掩码存进句柄"]
   I --> J["后续操作只校验句柄掩码<br/><i>不再查 ACL</i>"]
   E -.-> SACL["同时按 SACL 生成审计事件"]
-  classDef ok fill:#dcfce7,stroke:#16a34a
-  classDef bad fill:#fee2e2,stroke:#dc2626
+  classDef ok fill:#dcfce7,stroke:#16a34a,color:#14532d
+  classDef bad fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
   class I,J ok
   class DENY bad
 `}
@@ -315,9 +315,9 @@ flowchart TB
   NTK -->|"申请把某页设为可执行"| CI
   CI -->|"校验签名后才批准"| NTK
   NTK -.->|"读不到明文凭据"| LSAISO
-  classDef sec fill:#dcfce7,stroke:#16a34a,stroke-width:2px
-  classDef norm fill:#eef2ff,stroke:#6366f1
-  classDef hv fill:#4f46e5,stroke:#3730a3,color:#fff
+  classDef sec fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+  classDef norm fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
+  classDef hv fill:#c7d2fe,stroke:#4f46e5,color:#1e1b4b,stroke-width:3px
   class VTL1,SK,CI,LSAISO sec
   class VTL0,NTK,APP norm
   class HV hv

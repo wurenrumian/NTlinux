@@ -133,8 +133,8 @@ flowchart TB
   C --- OV["<b>overlayfs</b><br/>lowerdir 只读层<br/>+ upperdir 写层<br/><i>分层镜像</i>"]
   C --- SEC["<b>capabilities</b><br/>+ <b>seccomp-BPF</b><br/>+ <b>LSM</b><br/><i>削减权限</i>"]
   C --- NET["<b>veth + bridge</b><br/>+ netns<br/><i>网络</i>"]
-  classDef c fill:#fffbeb,stroke:#b45309,stroke-width:3px
-  classDef m fill:#fef3c7,stroke:#d97706
+  classDef c fill:#fffbeb,stroke:#b45309,stroke-width:3px,color:#451a03
+  classDef m fill:#fef3c7,stroke:#d97706,color:#451a03
   class C c
   class NS,CG,OV,SEC,NET m
 `}
@@ -178,8 +178,8 @@ flowchart TB
     end
     WC1 --> WK
   end
-  classDef lin fill:#fffbeb,stroke:#d97706
-  classDef win fill:#fee2e2,stroke:#dc2626,stroke-width:2px
+  classDef lin fill:#fffbeb,stroke:#d97706,color:#451a03
+  classDef win fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#7f1d1d
   class LC1,LC2,LA,LB lin
   class WC1,WA win
 `}

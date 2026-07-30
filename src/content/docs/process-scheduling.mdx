@@ -49,10 +49,10 @@ flowchart TB
     SCHED2 -.-> K2
     SCHED2 -.-> K3
   end
-  classDef proc fill:#eef2ff,stroke:#6366f1,stroke-width:2px
-  classDef thr fill:#e0e7ff,stroke:#4f46e5
-  classDef task fill:#fffbeb,stroke:#d97706,stroke-width:2px
-  classDef res fill:#fef3c7,stroke:#b45309,stroke-dasharray:4 3
+  classDef proc fill:#eef2ff,stroke:#6366f1,stroke-width:2px,color:#1e1b4b
+  classDef thr fill:#e0e7ff,stroke:#4f46e5,color:#1e1b4b
+  classDef task fill:#fffbeb,stroke:#d97706,stroke-width:2px,color:#451a03
+  classDef res fill:#fef3c7,stroke:#b45309,stroke-dasharray:4 3,color:#451a03
   class EP proc
   class T1,T2,T3 thr
   class K1,K2,K3 task
@@ -134,9 +134,9 @@ flowchart LR
   end
   Z["0 零页线程（专用）"]
   RT --> DY --> Z
-  classDef rt fill:#fee2e2,stroke:#dc2626
-  classDef dy fill:#eef2ff,stroke:#6366f1
-  classDef z fill:#f1f5f9,stroke:#94a3b8
+  classDef rt fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+  classDef dy fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
+  classDef z fill:#f1f5f9,stroke:#94a3b8,color:#0f172a
   class RT,R1,R2 rt
   class DY,D1,D2,D3,D4 dy
   class Z z
@@ -183,8 +183,8 @@ flowchart LR
   D["fair_sched_class<br/><b>SCHED_OTHER / BATCH / IDLE</b><br/>CFS → EEVDF"]
   E["idle_sched_class<br/><i>swapper</i>"]
   A --> B --> C --> D --> E
-  classDef s fill:#fffbeb,stroke:#d97706
-  classDef hi fill:#fef3c7,stroke:#b45309,stroke-width:2px
+  classDef s fill:#fffbeb,stroke:#d97706,color:#451a03
+  classDef hi fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#451a03
   class A,E s
   class B,C,D hi
 `}

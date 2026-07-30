@@ -83,12 +83,20 @@
 .mermaid-figure {
   margin: 1.75rem 0;
 }
+/* 图表始终是浅色卡片：暗色模式下也保持浅底，
+   这样节点文字可以统一用深色，不会出现浅字压浅底 */
 .mermaid-scroll {
   overflow-x: auto;
   padding: 1rem 0.5rem;
-  border: 1px solid var(--hairline);
+  border: 1px solid #cbd5e1;
   border-radius: 10px;
-  background: var(--surface-2);
+  background: #f8fafc;
+  color-scheme: light;
+}
+:root[data-theme='dark'] .mermaid-scroll {
+  border-color: #334155;
+  /* 略微压暗，减少暗色页面上的眩光 */
+  filter: brightness(0.94);
 }
 .mermaid-render {
   display: flex;

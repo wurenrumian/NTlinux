@@ -19,57 +19,50 @@ const { code, title } = Astro.props;
 <script>
   import mermaid from 'mermaid';
 
-  const LIGHT = {
+  // 图表在明暗两种模式下都渲染成「浅色卡片」：
+  // 节点一律浅底深字，避免暗色模式下浅字压浅底导致看不清，
+  // 也避免同一张图里带 classDef 与不带 classDef 的节点配色打架。
+  const PALETTE = {
     primaryColor: '#eef2ff',
-    primaryTextColor: '#1e293b',
+    primaryTextColor: '#1e1b4b',
     primaryBorderColor: '#6366f1',
-    lineColor: '#64748b',
+    lineColor: '#475569',
     secondaryColor: '#fef3c7',
     tertiaryColor: '#f1f5f9',
-    background: '#ffffff',
+    background: '#f8fafc',
     mainBkg: '#eef2ff',
     nodeBorder: '#6366f1',
-    clusterBkg: '#f8fafc',
-    clusterBorder: '#cbd5e1',
+    nodeTextColor: '#1e1b4b',
+    clusterBkg: '#ffffff',
+    clusterBorder: '#94a3b8',
     titleColor: '#0f172a',
     edgeLabelBackground: '#ffffff',
-    textColor: '#1e293b',
-  };
-
-  const DARK = {
-    primaryColor: '#1e293b',
-    primaryTextColor: '#e2e8f0',
-    primaryBorderColor: '#818cf8',
-    lineColor: '#94a3b8',
-    secondaryColor: '#422006',
-    tertiaryColor: '#0f172a',
-    background: '#0b1120',
-    mainBkg: '#1e293b',
-    nodeBorder: '#818cf8',
-    clusterBkg: '#111827',
-    clusterBorder: '#334155',
-    titleColor: '#f1f5f9',
-    edgeLabelBackground: '#0f172a',
-    textColor: '#e2e8f0',
+    textColor: '#0f172a',
+    labelTextColor: '#0f172a',
+    // 时序图
+    actorBkg: '#eef2ff',
+    actorBorder: '#6366f1',
+    actorTextColor: '#1e1b4b',
+    noteBkgColor: '#fef3c7',
+    noteTextColor: '#451a03',
+    noteBorderColor: '#d97706',
+    sequenceNumberColor: '#ffffff',
+    // 状态图
+    labelBackgroundColor: '#ffffff',
   };
 
   let counter = 0;
-
-  function currentTheme(): 'dark' | 'light' {
-    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-  }
 
   async function renderAll() {
     const figures = document.querySelectorAll<HTMLElement>('.mermaid-figure');
     if (figures.length === 0) return;
 
-    const dark = currentTheme() === 'dark';
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
       theme: 'base',
-      darkMode: dark,
-      themeVariables: dark ? DARK : LIGHT,
+      darkMode: false,
+      themeVariables: PALETTE,
       fontFamily:
         'ui-sans-serif, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif',
       fontSize: 14,
@@ -97,11 +90,7 @@ const { code, title } = Astro.props;
 
   renderAll();
 
-  // Starlight 的主题切换会改写 <html data-theme>，需要重绘以匹配配色
-  new MutationObserver((records) => {
-    if (records.some((r) => r.attributeName === 'data-theme')) renderAll();
-  }).observe(document.documentElement, { attributes: true });
-
-  // 视图切换（Astro ViewTransitions / 客户端导航）后重绘
+  // 视图切换（Astro ViewTransitions / 客户端导航）后重绘。
+  // 配色与主题无关，因此不需要监听 data-theme。
   document.addEventListener('astro:page-load', renderAll);
 </script>
