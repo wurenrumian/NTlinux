@@ -66,8 +66,12 @@ const { code, title } = Astro.props;
       fontFamily:
         'ui-sans-serif, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif',
       fontSize: 14,
-      flowchart: { curve: 'basis', padding: 14, useMaxWidth: true },
-      sequence: { useMaxWidth: true },
+      // useMaxWidth: false —— 让图按自然尺寸绘制。
+      // 设为 true 时宽图会被压缩到容器宽度，文字小到看不清；
+      // 现在改由外层 .mermaid-scroll 横向滚动来容纳。
+      flowchart: { curve: 'basis', padding: 14, useMaxWidth: false },
+      sequence: { useMaxWidth: false, width: 170, boxMargin: 8 },
+      state: { useMaxWidth: false },
     });
 
     for (const fig of figures) {

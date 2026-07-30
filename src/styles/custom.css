@@ -103,14 +103,16 @@
   justify-content: center;
   min-height: 2rem;
 }
+/* 图按自然尺寸绘制：窄图居中，宽图撑开由外层横向滚动 */
+.mermaid-render svg {
+  flex: none;
+  max-width: none;
+  height: auto;
+}
 .mermaid-render[aria-busy]::after {
   content: '绘制中…';
   color: var(--ink-dim);
   font-size: 0.85rem;
-}
-.mermaid-render svg {
-  max-width: 100%;
-  height: auto;
 }
 .mermaid-figure figcaption {
   margin-top: 0.6rem;

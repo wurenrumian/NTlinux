@@ -111,7 +111,7 @@ sequenceDiagram
   participant G as RCU 回收
   R1->>R1: rcu_read_lock()<br/>【非抢占内核下是空操作】
   R1->>R1: p = rcu_dereference(gp)<br/>读旧版本
-  W->>W: q = kmalloc(); *q = *p; 修改 q
+  W->>W: q = kmalloc()<br/>*q = *p<br/>在副本上修改
   W->>W: rcu_assign_pointer(gp, q)<br/>【原子发布新版本】
   Note over R2: 新读者从此看到新版本
   R2->>R2: rcu_read_lock() → 读到 q

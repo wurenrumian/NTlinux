@@ -28,7 +28,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
   title="NT：稳定面在用户态 DLL；syscall 号是可变的内部实现细节"
   code={`
 flowchart TB
-  A["应用: CreateFileW(L\\"C:\\\\a.txt\\", ...)"]
+  A["应用: CreateFileW 打开 C:\\a.txt"]
   A --> B["<b>kernel32.dll</b><br/>↓ API Set 重定向<br/>api-ms-win-core-file-l1-*.dll"]
   B --> C["<b>kernelbase.dll</b>: CreateFileW<br/>路径转换 C:\\a.txt → \\??\\C:\\a.txt<br/>填 OBJECT_ATTRIBUTES"]
   C --> D["<b>ntdll.dll</b>: NtCreateFile<br/>mov r10, rcx<br/>mov eax, 0x55  ← <i>号随版本变</i><br/>syscall"]
@@ -103,7 +103,7 @@ Application Compatibility Database (sysmain.sdb)
   title="Linux：稳定面就是 syscall 表本身；libc 只是可替换的便利层"
   code={`
 flowchart TB
-  A["应用: open(\\"/a.txt\\", O_RDONLY)"]
+  A["应用: open(/a.txt, O_RDONLY)"]
   A --> B["<b>glibc / musl / 直接汇编</b><br/><i>可替换，不是契约</i>"]
   B --> C["mov eax, 257  ← <b>永久固定</b><br/>syscall"]
   C -.ring 3 → ring 0.-> D["entry_SYSCALL_64<br/>→ do_syscall_64"]
